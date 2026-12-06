@@ -623,6 +623,11 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
 
     @QtCore.Slot(int, QtGui.QImage)
     def on_thumbnail_ready(self, frame_num, q_image):
+        # Drop queued results from a cancelled worker (e.g. previous media):
+        # they were posted before wait() returned and would poison the cache.
+        sender = self.sender()
+        if sender is not None and sender is not self.worker:
+            return
         # Convert the thread-safe QImage back to a GUI-friendly QPixmap
         self.thumbnail_cache[frame_num] = QtGui.QPixmap.fromImage(q_image)
         # We received new data, request a repaint
