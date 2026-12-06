@@ -1753,11 +1753,7 @@ def zoom_current_image_100(main_window: "MainWindow"):
     view = main_window.graphicsViewFrame
     if not view.scene():
         return
-    items = view.scene().items()
-    pixmap_item = next(
-        (item for item in items if isinstance(item, QtWidgets.QGraphicsPixmapItem)),
-        None,
-    )
+    pixmap_item = graphics_view_actions.get_display_pixmap_item(main_window)
     if pixmap_item is None:
         return
 

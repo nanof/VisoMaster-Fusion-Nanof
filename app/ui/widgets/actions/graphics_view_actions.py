@@ -412,6 +412,9 @@ def primary_preview_graphics_item_for_fit(
         except RuntimeError:
             return None, None
 
+    pair = _visible_item_rect(get_screenshot_overlay_item(main_window))
+    if pair[0] is not None:
+        return pair
     pair = _visible_item_rect(getattr(main_window, "_video_preview_fsr_gl_item", None))
     if pair[0] is not None:
         return pair
@@ -422,12 +425,17 @@ def primary_preview_graphics_item_for_fit(
     if pair[0] is not None:
         return pair
 
+    overlay_item = getattr(main_window, "_screenshot_overlay_item", None)
     for item in scene.items():
-        if isinstance(item, QtWidgets.QGraphicsPixmapItem) and item.isVisible():
+        if (
+            isinstance(item, QtWidgets.QGraphicsPixmapItem)
+            and item is not overlay_item
+            and item.isVisible()
+        ):
             return item, item.boundingRect()
 
     for item in scene.items():
-        if isinstance(item, QtWidgets.QGraphicsPixmapItem):
+        if isinstance(item, QtWidgets.QGraphicsPixmapItem) and item is not overlay_item:
             return item, item.boundingRect()
     return None, None
 
@@ -456,6 +464,8 @@ def composite_fsr_preview_overlay_if_needed(
         return
     vp = gv.viewport()
     if not isinstance(vp, VisoMasterPreviewOpenGLViewport):
+        return
+    if screenshot_overlay_visible(main_window):
         return
     item = getattr(main_window, "_video_preview_fsr_gl_item", None)
     if item is None:
@@ -488,6 +498,8 @@ def composite_nis_preview_overlay_if_needed(
         return
     vp = gv.viewport()
     if not isinstance(vp, VisoMasterPreviewOpenGLViewport):
+        return
+    if screenshot_overlay_visible(main_window):
         return
     item = getattr(main_window, "_video_preview_nis_gl_item", None)
     if item is None:
@@ -529,12 +541,171 @@ def _cached_graphics_view_pixmap_item(
                 return cached
         except RuntimeError:
             pass
+    overlay_item = getattr(main_window, "_screenshot_overlay_item", None)
     for item in scene.items():
-        if isinstance(item, QtWidgets.QGraphicsPixmapItem):
+        if isinstance(item, QtWidgets.QGraphicsPixmapItem) and item is not overlay_item:
             main_window._gv_preview_pixmap_item = item
             return item
     main_window._gv_preview_pixmap_item = None
     return None
+
+
+# ---------------------------------------------------------------------------
+# Session screenshot overlay (see screenshot_actions)
+# ---------------------------------------------------------------------------
+_SCREENSHOT_OVERLAY_Z = 10000.0
+
+
+def _item_belongs_to_scene(item, scene) -> bool:
+    try:
+        return item is not None and item.scene() is scene
+    except RuntimeError:
+        return False
+
+
+def get_base_pixmap_item(
+    main_window: "MainWindow",
+) -> QtWidgets.QGraphicsPixmapItem | None:
+    """Live preview pixmap item, never the session screenshot overlay."""
+    return _cached_graphics_view_pixmap_item(
+        main_window, main_window.graphicsViewFrame.scene()
+    )
+
+
+def get_screenshot_overlay_item(
+    main_window: "MainWindow",
+) -> QtWidgets.QGraphicsPixmapItem | None:
+    scene = main_window.graphicsViewFrame.scene()
+    overlay_item = getattr(main_window, "_screenshot_overlay_item", None)
+    return overlay_item if _item_belongs_to_scene(overlay_item, scene) else None
+
+
+def screenshot_overlay_visible(main_window: "MainWindow") -> bool:
+    overlay_item = get_screenshot_overlay_item(main_window)
+    try:
+        return overlay_item is not None and overlay_item.isVisible()
+    except RuntimeError:
+        return False
+
+
+def ensure_screenshot_overlay_item(
+    main_window: "MainWindow",
+) -> QtWidgets.QGraphicsPixmapItem:
+    """Create or reuse the top-level session screenshot item."""
+    overlay_item = get_screenshot_overlay_item(main_window)
+    if overlay_item is None:
+        overlay_item = QtWidgets.QGraphicsPixmapItem()
+        overlay_item.setTransformationMode(
+            QtCore.Qt.TransformationMode.SmoothTransformation
+        )
+        overlay_item.setZValue(_SCREENSHOT_OVERLAY_Z)
+        main_window.graphicsViewFrame.scene().addItem(overlay_item)
+        main_window._screenshot_overlay_item = overlay_item
+    return overlay_item
+
+
+def get_display_pixmap_item(main_window: "MainWindow"):
+    """Item currently shown to the user: the screenshot overlay, else the live frame."""
+    if screenshot_overlay_visible(main_window):
+        return get_screenshot_overlay_item(main_window)
+    item, _rect = primary_preview_graphics_item_for_fit(main_window)
+    return item
+
+
+def get_last_preview_frame_source(main_window: "MainWindow"):
+    """Last frame handed to the preview: a QPixmap or a BGR ndarray (GL paths).
+
+    GL blend / FSR / NIS paths leave the QGraphicsPixmapItem hidden and stale, so
+    screenshots read the source recorded by update_graphics_view instead.
+    """
+    source = getattr(main_window, "_last_preview_frame_source", None)
+    if isinstance(source, QtGui.QPixmap) and not source.isNull():
+        return source
+    if isinstance(source, np.ndarray) and source.size > 0:
+        return source
+    pixmap_item = get_base_pixmap_item(main_window)
+    if pixmap_item is not None and not pixmap_item.pixmap().isNull():
+        return pixmap_item.pixmap()
+    return None
+
+
+def _record_last_preview_frame_source(
+    main_window: "MainWindow",
+    pixmap: QtGui.QPixmap,
+    gpu_blend,
+    preview_frame_bgr,
+) -> None:
+    if gpu_blend is not None:
+        source = gpu_blend[1]
+    elif preview_frame_bgr is not None:
+        source = preview_frame_bgr
+    elif pixmap is not None and not pixmap.isNull():
+        source = pixmap
+    else:
+        source = None
+    main_window._last_preview_frame_source = source
+    take_button = getattr(main_window, "takeScreenshotButton", None)
+    if take_button is not None:
+        take_button.setEnabled(source is not None)
+
+
+def _sync_screenshot_overlay(main_window: "MainWindow") -> None:
+    """Keep a visible session screenshot on top while the live frame updates below."""
+    show_button = getattr(main_window, "showScreenshotButton", None)
+    session_screenshot = getattr(main_window, "session_screenshot", None)
+    if (
+        show_button is None
+        or not show_button.isChecked()
+        or session_screenshot is None
+        or session_screenshot.isNull()
+    ):
+        return
+    overlay_item = ensure_screenshot_overlay_item(main_window)
+    if overlay_item.pixmap().cacheKey() != session_screenshot.cacheKey():
+        overlay_item.setPixmap(session_screenshot)
+    if not overlay_item.isVisible():
+        overlay_item.show()
+        update_screenshot_badge(main_window)
+
+
+_SCREENSHOT_BADGE_STYLE = (
+    "QLabel { background-color: rgba(230, 140, 20, 215); color: #ffffff; "
+    "padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; }"
+)
+
+
+def _position_screenshot_badge(main_window: "MainWindow", badge, margin: int = 8):
+    badge.adjustSize()
+    vw = main_window.graphicsViewFrame.width()
+    badge.move(max(margin, (vw - badge.width()) // 2), margin)
+    badge.raise_()
+
+
+def update_screenshot_badge(main_window: "MainWindow") -> None:
+    """Show a top-centre badge while the session screenshot covers the live preview."""
+    visible = screenshot_overlay_visible(main_window)
+    badge = getattr(main_window, "previewScreenshotBadge", None)
+    if badge is None:
+        if not visible:
+            return
+        view = main_window.graphicsViewFrame
+        if not isinstance(view, QtWidgets.QWidget):
+            return
+        badge = QtWidgets.QLabel(view)
+        badge.setObjectName("previewScreenshotBadge")
+        badge.setStyleSheet(_SCREENSHOT_BADGE_STYLE)
+        badge.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        main_window.previewScreenshotBadge = badge
+    if visible:
+        frame_number = int(getattr(main_window, "session_screenshot_frame_number", 0))
+        badge.setText(
+            f"SCREENSHOT · frame {frame_number} — showing the captured frame, "
+            "not the live preview"
+        )
+        _position_screenshot_badge(main_window, badge)
+    badge.setVisible(visible)
 
 
 def _blend_gl_item_still_valid(
@@ -618,6 +789,31 @@ def _preview_scene_rect_size_changed(
 
 # @misc_helpers.benchmark  (Keep this decorator if you have it)
 def update_graphics_view(
+    main_window: "MainWindow",
+    pixmap: QtGui.QPixmap,
+    current_frame_number: int,
+    reset_fit: bool = False,
+    size_mode: str = "preserve_previous_pixmap_size",
+    *,
+    gpu_blend: tuple[np.ndarray, np.ndarray, float] | None = None,
+    preview_frame_bgr: np.ndarray | None = None,
+):
+    _record_last_preview_frame_source(
+        main_window, pixmap, gpu_blend, preview_frame_bgr
+    )
+    _update_graphics_view_impl(
+        main_window,
+        pixmap,
+        current_frame_number,
+        reset_fit,
+        size_mode,
+        gpu_blend=gpu_blend,
+        preview_frame_bgr=preview_frame_bgr,
+    )
+    _sync_screenshot_overlay(main_window)
+
+
+def _update_graphics_view_impl(
     main_window: "MainWindow",
     pixmap: QtGui.QPixmap,
     current_frame_number: int,
@@ -1156,6 +1352,9 @@ def position_preview_overlay_labels(main_window: "MainWindow") -> None:
                 max(margin, vh - settings_lbl.height() - margin),
             )
             settings_lbl.raise_()
+    badge = getattr(main_window, "previewScreenshotBadge", None)
+    if badge is not None and badge.isVisible():
+        _position_screenshot_badge(main_window, badge, margin)
     notif_lbl = getattr(main_window, "previewNotificationLabel", None)
     if notif_lbl is not None and notif_lbl.isVisible():
         notif_lbl.adjustSize()

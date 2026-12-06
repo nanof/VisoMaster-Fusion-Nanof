@@ -18,6 +18,7 @@ from app.ui.widgets.actions import layout_actions
 from app.ui.widgets.actions import video_control_actions
 from app.ui.widgets.actions.video_seek_actions import CompositeTimelineWidget
 from app.ui.widgets.actions import filter_actions
+from app.ui.widgets.actions import screenshot_actions
 from app.ui.widgets.actions import save_load_actions
 from app.ui.widgets.actions import list_view_actions
 from app.ui.widgets.actions import preview_notification_actions
@@ -636,6 +637,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self._install_media_controls_layout()
         self._install_compare_mask_toggle_buttons()
         self._install_media_controls_separator()
+        screenshot_actions.add_screenshot_controls(self)
         self.verticalSpacer.changeSize(
             20,
             2,
