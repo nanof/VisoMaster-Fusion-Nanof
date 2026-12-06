@@ -2208,6 +2208,10 @@ class FrameWorker(threading.Thread):
             and self.local_control_state_from_feeder.get("edit_enabled", True)
             and parameters.get("FaceEditorBeforeTypeSelection", "Beginning") == stage
         ):
+            # Restorers can hand back uint8. The paste affine also uses grid_sample,
+            # which rejects Byte on CUDA, so keep the post-swap crop in float.
+            if not swap.is_floating_point():
+                swap = swap.float()
             return self.frame_edits.apply_face_shaping_gpu(swap, kps_ref, parameters)
         return swap
 

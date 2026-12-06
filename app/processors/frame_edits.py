@@ -1544,9 +1544,10 @@ class FrameEdits:
             return img
 
         device = img.device
-        C, H, W = img.shape
+        _, H, W = img.shape
+        cache_key = (H, W, str(device))
 
-        if self._shaping_cache is None or self._shaping_cache["shape"] != (H, W):
+        if self._shaping_cache is None or self._shaping_cache.get("key") != cache_key:
             y, x = torch.meshgrid(
                 torch.arange(H, device=device, dtype=torch.float32),
                 torch.arange(W, device=device, dtype=torch.float32),
@@ -1567,7 +1568,7 @@ class FrameEdits:
             edge_mask = edge_mask * edge_mask * (3.0 - 2.0 * edge_mask)
 
             self._shaping_cache = {
-                "shape": (H, W),
+                "key": cache_key,
                 "x": x,
                 "y": y,
                 "x_diff": x_diff,
@@ -1692,12 +1693,21 @@ class FrameEdits:
 
         import torch.nn.functional as F
 
+        # CUDA grid_sampler has no Byte/uint8 kernel. The aligned crop stays
+        # uint8 until swap_core promotes it, and pre-swap shaping runs on that crop.
+        src_dtype = img.dtype
+        img_f = img if src_dtype == torch.float32 else img.float()
         img_warped = F.grid_sample(
-            img.unsqueeze(0),
+            img_f.unsqueeze(0),
             grid,
             mode="bilinear",
             padding_mode="reflection",
             align_corners=True,
         ).squeeze(0)
+
+        if src_dtype == torch.uint8:
+            img_warped = img_warped.round_().clamp_(0, 255).to(torch.uint8)
+        elif img_warped.dtype != src_dtype:
+            img_warped = img_warped.to(src_dtype)
 
         return img_warped
