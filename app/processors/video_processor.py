@@ -3765,6 +3765,33 @@ class VideoProcessor(QObject):
             fn += 1
         return fn
 
+    @staticmethod
+    def choose_display_frame(
+        next_frame: int,
+        ready_frames: Mapping[int, Any],
+        *,
+        draining_tail: bool,
+        unfinished_tasks: int,
+        force_finalize: bool,
+    ) -> int:
+        """Frame index to write next while playback or a recording tail drains.
+
+        The expected frame is written as usual. The smallest ready frame is
+        taken only when the expected one will not come: no task left in the
+        workers, or the tail stall watchdog has fired. Taking it earlier swaps
+        the last frames of a recording when N+1 is ready and N is still in a
+        worker.
+        """
+        expected = int(next_frame)
+        if (
+            draining_tail
+            and ready_frames
+            and expected not in ready_frames
+            and (int(unfinished_tasks) == 0 or force_finalize)
+        ):
+            return int(min(ready_frames))
+        return expected
+
     def display_next_frame(self):
         """
         The core metronome loop.
@@ -3984,13 +4011,18 @@ class VideoProcessor(QObject):
                             )
 
                     frame_number_to_display = self.next_frame_to_display
-                elif draining_tail and self.frames_to_display:
-                    frame_number_to_display = min(self.frames_to_display)
                 else:
-                    frame_number_to_display = self.next_frame_to_display
+                    frame_number_to_display = self.choose_display_frame(
+                        self.next_frame_to_display,
+                        self.frames_to_display,
+                        draining_tail=draining_tail,
+                        unfinished_tasks=self._safe_unfinished_tasks(),
+                        force_finalize=self.tail_force_finalize_due_to_stall,
+                    )
 
-                    # Skip frames that were corrupted/skipped during processing
-                    # Find the next non-skipped frame to display
+                    # Skip frames that were corrupted/skipped during processing.
+                    # Runs for normal playback and for the recording tail, so a
+                    # flushed frame is not written if it was already dropped.
                     original_frame = frame_number_to_display
                     while (
                         frame_number_to_display in self.skipped_frames
@@ -5288,7 +5320,8 @@ class VideoProcessor(QObject):
         print("[INFO] Waiting for worker threads to complete...")
         with _stop_perf_phase("heavy.join_and_clear_threads"):
             self.join_and_clear_threads(
-                skip_post_join_gpu_cleanup=self._stop_defer_gpu_gc
+                skip_post_join_gpu_cleanup=self._stop_defer_gpu_gc,
+                release_ort_arena=was_recording_default_style,
             )
         with _stop_perf_phase("heavy.clear_restorer_infer_cache"):
             self.clear_restorer_infer_cache()
@@ -5582,7 +5615,12 @@ class VideoProcessor(QObject):
                         f"[WARN] Error setting stop_event on thread {thread.name}: {e}"
                     )
 
-    def join_and_clear_threads(self, *, skip_post_join_gpu_cleanup: bool = False):
+    def join_and_clear_threads(
+        self,
+        *,
+        skip_post_join_gpu_cleanup: bool = False,
+        release_ort_arena: bool = False,
+    ):
         """
         Stops and waits for all pool worker threads to finish.
         This function's *only* job is to set events, send pills, and join.
@@ -5662,6 +5700,12 @@ class VideoProcessor(QObject):
             with _stop_perf_phase("join_workers.empty_cache"):
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+
+        if release_ort_arena:
+            try:
+                self.main_window.models_processor.request_ort_arena_shrink()
+            except Exception as exc:
+                print(f"[WARN] ORT arena shrink was not requested: {exc}")
 
     @staticmethod
     def _scaled_dimensions_for_height(

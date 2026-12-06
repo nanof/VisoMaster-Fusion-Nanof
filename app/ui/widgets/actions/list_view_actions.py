@@ -2686,6 +2686,207 @@ def _is_target_media_file_stable(main_window: "MainWindow", path: str) -> bool:
 _TARGET_MEDIA_STABILITY_TIMEOUT_SECONDS = 30.0
 
 
+def _normalize_media_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _path_is_under_folder(path: str, folder: str) -> bool:
+    """True if ``path`` is ``folder`` or a descendant. Does not open the file."""
+    try:
+        common = os.path.commonpath(
+            [_normalize_media_path(folder), _normalize_media_path(path)]
+        )
+        return _normalize_media_path(common) == _normalize_media_path(folder)
+    except ValueError:
+        return False
+
+
+def _reset_selected_target_video_if_removed(main_window: "MainWindow") -> None:
+    """Release playback and face state when the active target media is unloaded."""
+    if hasattr(main_window, "targetFacesList"):
+        try:
+            card_actions.clear_target_faces(main_window, refresh_frame=False)
+        except Exception:
+            pass
+    video_processor = getattr(main_window, "video_processor", None)
+    if video_processor is not None:
+        try:
+            video_processor.stop_processing()
+        except Exception:
+            pass
+        media_capture = getattr(video_processor, "media_capture", None)
+        if media_capture is not None:
+            try:
+                media_capture.release()
+            except Exception:
+                pass
+            try:
+                video_processor.media_capture = None
+            except Exception:
+                pass
+    try:
+        main_window.selected_video_button = None
+    except Exception:
+        pass
+    if hasattr(main_window, "selected_target_face_id"):
+        main_window.selected_target_face_id = None
+    if hasattr(main_window, "cur_selected_target_face_button"):
+        main_window.cur_selected_target_face_button = None
+    if hasattr(main_window, "parameters"):
+        main_window.parameters = {}
+    scene = getattr(main_window, "scene", None)
+    if scene is not None:
+        try:
+            scene.clear()
+        except Exception:
+            pass
+
+
+def _drop_target_media_button(main_window: "MainWindow", button) -> None:
+    media_id = getattr(button, "media_id", None)
+    target_videos = getattr(main_window, "target_videos", None)
+    if media_id is not None and isinstance(target_videos, dict):
+        target_videos.pop(media_id, None)
+    norm = _normalize_media_path(getattr(button, "media_path", "") or "")
+    if norm:
+        seen = getattr(main_window, "_target_folder_seen_paths", None)
+        if seen is not None:
+            seen.discard(norm)
+        loading = getattr(main_window, "_target_folder_loading_paths", None)
+        if loading is not None:
+            loading.discard(norm)
+    try:
+        button.deleteLater()
+    except Exception:
+        pass
+
+
+def _iter_target_media_buttons(list_widget):
+    count_fn = getattr(list_widget, "count", None)
+    item_fn = getattr(list_widget, "item", None)
+    item_widget_fn = getattr(list_widget, "itemWidget", None)
+    take_fn = getattr(list_widget, "takeItem", None)
+    if not all(callable(fn) for fn in (count_fn, item_fn, take_fn)):
+        return
+    for index in range(count_fn() - 1, -1, -1):
+        item = item_fn(index)
+        button = (
+            item_widget_fn(item)
+            if callable(item_widget_fn) and item is not None
+            else None
+        )
+        yield index, button, take_fn
+
+
+def _prune_missing_auto_loaded_target_media(
+    main_window: "MainWindow", folder: str, on_disk: set[str]
+) -> None:
+    """Unload target cards under ``folder`` whose files are no longer on disk."""
+    list_widget = getattr(main_window, "targetVideosList", None)
+    if list_widget is None:
+        return
+    removed_any = False
+    updates_fn = getattr(list_widget, "setUpdatesEnabled", None)
+    if callable(updates_fn):
+        updates_fn(False)
+    try:
+        for index, button, take_fn in _iter_target_media_buttons(list_widget) or ():
+            if button is None or getattr(button, "is_webcam", False):
+                continue
+            media_path = getattr(button, "media_path", None)
+            if not media_path:
+                continue
+            norm = _normalize_media_path(media_path)
+            if not _path_is_under_folder(norm, folder) or norm in on_disk:
+                continue
+            if getattr(main_window, "selected_video_button", None) is button:
+                _reset_selected_target_video_if_removed(main_window)
+            take_fn(index)
+            _drop_target_media_button(main_window, button)
+            removed_any = True
+    finally:
+        if callable(updates_fn):
+            updates_fn(True)
+
+    count_fn = getattr(list_widget, "count", None)
+    if removed_any and callable(count_fn) and count_fn() == 0:
+        signal = getattr(main_window, "placeholder_update_signal", None)
+        if signal is not None:
+            try:
+                signal.emit(list_widget, False)
+            except Exception:
+                pass
+
+
+def _remove_subfolder_target_media(main_window: "MainWindow", folder: str) -> None:
+    """Drop media that the recursive watcher added under ``folder``."""
+    root = _normalize_media_path(folder)
+    list_widget = getattr(main_window, "targetVideosList", None)
+    if list_widget is None:
+        return
+    updates_fn = getattr(list_widget, "setUpdatesEnabled", None)
+    if callable(updates_fn):
+        updates_fn(False)
+    try:
+        for index, button, take_fn in _iter_target_media_buttons(list_widget) or ():
+            if button is None or getattr(button, "is_webcam", False):
+                continue
+            media_path = getattr(button, "media_path", None)
+            if not media_path:
+                continue
+            norm = _normalize_media_path(media_path)
+            if not _path_is_under_folder(norm, folder):
+                continue
+            parent = _normalize_media_path(os.path.dirname(media_path))
+            if parent == root:
+                continue
+            if getattr(main_window, "selected_video_button", None) is button:
+                _reset_selected_target_video_if_removed(main_window)
+            take_fn(index)
+            _drop_target_media_button(main_window, button)
+    finally:
+        if callable(updates_fn):
+            updates_fn(True)
+
+    seen = getattr(main_window, "_target_folder_seen_paths", None)
+    if seen is not None:
+        main_window._target_folder_seen_paths = {
+            path
+            for path in list(seen)
+            if _normalize_media_path(os.path.dirname(path)) == root
+        }
+
+
+def _clear_auto_loaded_target_media(main_window: "MainWindow") -> None:
+    """Remove non-webcam target media that the folder watcher had loaded."""
+    clear_stop_loading_target_media(main_window, clear_list=False)
+    if hasattr(main_window, "targetFacesList"):
+        try:
+            card_actions.clear_target_faces(main_window, refresh_frame=False)
+        except Exception:
+            pass
+    selected = getattr(main_window, "selected_video_button", None)
+    if selected is not None and not getattr(selected, "is_webcam", False):
+        _reset_selected_target_video_if_removed(main_window)
+
+    list_widget = getattr(main_window, "targetVideosList", None)
+    if list_widget is None:
+        return
+    updates_fn = getattr(list_widget, "setUpdatesEnabled", None)
+    if callable(updates_fn):
+        updates_fn(False)
+    try:
+        for index, button, take_fn in _iter_target_media_buttons(list_widget) or ():
+            if button is not None and getattr(button, "is_webcam", False):
+                continue
+            take_fn(index)
+            if button is not None:
+                _drop_target_media_button(main_window, button)
+    finally:
+        if callable(updates_fn):
+            updates_fn(True)
+
+
 def scan_and_append_new_target_media(main_window: "MainWindow"):
     """Append only new media files from the configured target folder."""
     from app.ui.widgets.actions import video_control_actions
@@ -2719,6 +2920,9 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
                 + misc_helpers.get_image_files(folder, False)
             )
         ]
+
+    on_disk = {_normalize_media_path(path) for path in media_files}
+    _prune_missing_auto_loaded_target_media(main_window, folder, on_disk)
 
     ignored = getattr(main_window, "_target_folder_ignored_paths", None)
     if ignored is None:
@@ -2813,9 +3017,15 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool):
     for d in list(watcher.directories()):
         watcher.removePath(d)
 
+    was_watching = bool(getattr(main_window, "_target_folder_watch_active", False))
     if not enabled:
+        main_window._target_folder_watch_active = False
         timer.stop()
+        if was_watching:
+            _clear_auto_loaded_target_media(main_window)
         return
+
+    main_window._target_folder_watch_active = True
 
     folder = _get_target_folder_path(main_window)
     if not folder:
@@ -2828,5 +3038,8 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool):
     )
     for d in _collect_watch_dirs(folder, recursive):
         watcher.addPath(d)
+
+    if not recursive:
+        _remove_subfolder_target_media(main_window, folder)
 
     scan_and_append_new_target_media(main_window)

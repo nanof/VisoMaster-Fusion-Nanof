@@ -1677,6 +1677,24 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
             main_window.job_processor.master_assets_loaded_event.set()
 
 
+def _restore_job_selected_face(main_window: "MainWindow", job_data: dict) -> None:
+    """Restore the face used to name the clustered output subfolder.
+
+    Selecting the job media clears ``cur_selected_target_face_button``. Output
+    clustering reads that button, so a batch job would otherwise skip the
+    embedding subfolder.
+    """
+    selected_face_id = job_data.get("selected_target_face_id")
+    if selected_face_id is None:
+        return
+    button = main_window.target_faces.get(selected_face_id)
+    if button is None:
+        return
+    main_window.selected_target_face_id = selected_face_id
+    main_window.cur_selected_target_face_button = button
+    button.setChecked(True)
+
+
 @Slot(dict)
 def load_job_settings(main_window: "MainWindow", job_data: dict):
     """
@@ -1720,6 +1738,7 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
 
         # 2. Load target faces and parameters.
         _load_job_target_faces_and_params(main_window, job_data)
+        _restore_job_selected_face(main_window, job_data)
 
         # 3. Load controls/state.
         _load_job_controls_and_state(main_window, job_data, is_batch_load=True)

@@ -203,7 +203,7 @@ class PerformRecast:
         # from the bound pointers.
         if mp.device_type == "cuda":
             torch.cuda.current_stream().synchronize()
-        session.run_with_iobinding(io_binding)
+        mp.run_session_with_iobinding(session, io_binding)
         return out_buffers
 
     def _infer_numpy(

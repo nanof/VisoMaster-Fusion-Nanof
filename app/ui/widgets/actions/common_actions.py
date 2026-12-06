@@ -234,6 +234,9 @@ def update_control(
                 ] = control_value
     sync_all_widgets_for_control_key(main_window, control_name, control_value)
     refresh_frame(main_window)
+    # Model toggles unload sessions even when no media is open. The playback
+    # loop is the other place that refreshes the bar, so do it here too.
+    update_gpu_memory_progressbar(main_window)
 
 
 def create_default_parameter(
@@ -462,6 +465,7 @@ def reset_selected_face_parameters(
 # Keep a parameter row container and its child widgets in sync when hiding/showing
 # dependency-driven controls.
 def set_parameter_row_visibility(current_widget, visible: bool):
+    visible = visible and getattr(current_widget, "_layout_hidden", False) is not True
     if hasattr(current_widget, "row_widget") and current_widget.row_widget:
         current_widget.row_widget.setVisible(visible)
     else:

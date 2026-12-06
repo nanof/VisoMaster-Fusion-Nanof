@@ -178,17 +178,37 @@ def _xseg_returning(fill):
 
 PROFILE_YAW = 55.0
 FRONTAL_YAW = 10.0
+_GUARD_ON = {
+    "SegGuardEnableToggle": True,
+    "SegGuardMinYawSlider": 40,
+    "SegGuardMinFaceRatioSlider": 30,
+}
 
 
 def test_occluder_bypassed_on_profile_when_mask_collapses():
-    """Extreme yaw + collapsed mask == model failure -> bypass, swap still applied."""
+    """A deep collapse at an extreme angle returns a fully clear mask."""
+    fm = _make_face_masks()
+    fm.run_occluder = _occluder_returning(0.05)
+
+    mask = fm.apply_occlusion(
+        torch.zeros((3, 256, 256)),
+        amount=0,
+        parameters=_GUARD_ON,
+        yaw_deg=PROFILE_YAW,
+    )
+
+    assert mask.shape == (1, 256, 256)
+    assert mask.min().item() == 1.0, "a full-weight rescue must clear the mask"
+
+
+def test_occluder_stays_collapsed_when_safeguard_is_off():
+    """Missing keys keep the safeguard off, so a profile collapse is left alone."""
     fm = _make_face_masks()
     fm.run_occluder = _occluder_returning(0.05)
 
     mask = fm.apply_occlusion(torch.zeros((3, 256, 256)), amount=0, yaw_deg=PROFILE_YAW)
 
-    assert mask.shape == (1, 256, 256)
-    assert mask.min().item() == 1.0, "bypass must return a fully clear mask"
+    assert mask.min().item() == 0.0
 
 
 def test_occluder_respected_when_frontal_face_is_heavily_occluded():
@@ -200,7 +220,12 @@ def test_occluder_respected_when_frontal_face_is_heavily_occluded():
     fm = _make_face_masks()
     fm.run_occluder = _occluder_returning(0.05)
 
-    mask = fm.apply_occlusion(torch.zeros((3, 256, 256)), amount=0, yaw_deg=FRONTAL_YAW)
+    mask = fm.apply_occlusion(
+        torch.zeros((3, 256, 256)),
+        amount=0,
+        parameters=_GUARD_ON,
+        yaw_deg=FRONTAL_YAW,
+    )
 
     assert mask.min().item() == 0.0, "occlusion must survive on a frontal face"
     # Tolerance covers row quantization in the stub (1 row == 1/256).
@@ -208,11 +233,16 @@ def test_occluder_respected_when_frontal_face_is_heavily_occluded():
 
 
 def test_occluder_respected_on_profile_when_mask_is_plausible():
-    """Extreme yaw alone must not trigger a bypass if the mask looks sane."""
+    """Extreme yaw alone must not trigger a rescue if the mask looks sane."""
     fm = _make_face_masks()
     fm.run_occluder = _occluder_returning(0.75)
 
-    mask = fm.apply_occlusion(torch.zeros((3, 256, 256)), amount=0, yaw_deg=PROFILE_YAW)
+    mask = fm.apply_occlusion(
+        torch.zeros((3, 256, 256)),
+        amount=0,
+        parameters=_GUARD_ON,
+        yaw_deg=PROFILE_YAW,
+    )
 
     assert abs(mask.mean().item() - 0.75) < 1e-6
 
@@ -222,16 +252,34 @@ def test_occluder_not_bypassed_when_yaw_unknown():
     fm = _make_face_masks()
     fm.run_occluder = _occluder_returning(0.05)
 
-    mask = fm.apply_occlusion(torch.zeros((3, 256, 256)), amount=0)
+    mask = fm.apply_occlusion(
+        torch.zeros((3, 256, 256)), amount=0, parameters=_GUARD_ON
+    )
 
     assert mask.min().item() == 0.0
 
 
-def test_xseg_bypassed_on_profile_returns_four_independent_zero_masks():
+def test_occluder_partial_weight_lifts_the_mask_without_clearing_it():
+    """A mild collapse is blended, not replaced by an all-clear mask."""
+    fm = _make_face_masks()
+    fm.run_occluder = _occluder_returning(0.20)
+    params = {
+        "SegGuardEnableToggle": True,
+        "SegGuardMinYawSlider": 50,
+        "SegGuardMinFaceRatioSlider": 30,
+    }
+
+    mask = fm.apply_occlusion(
+        torch.zeros((3, 256, 256)), amount=0, parameters=params, yaw_deg=55.0
+    )
+
+    assert 0.0 < mask.min().item() < 1.0
+
+
+def test_xseg_profile_collapse_keeps_an_inner_face_oval():
     """
-    XSeg returns inverted masks (0 = Face), so an all-zero bypass makes every
-    consumer's (1 - mask) a no-op. The four results must not alias each other:
-    the pipeline applies in-place mask math to them.
+    A collapsed XSeg is blended toward a soft oval and still runs the normal
+    pipeline. The four results must not alias each other.
     """
     fm = _make_face_masks()
     fm.run_dfl_xseg = _xseg_returning(0.05)
@@ -240,18 +288,21 @@ def test_xseg_bypassed_on_profile_returns_four_independent_zero_masks():
         torch.zeros((3, 256, 256)),
         amount=0,
         mouth=torch.zeros((1, 256, 256)),
-        parameters={},
+        parameters=_GUARD_ON,
         yaw_deg=PROFILE_YAW,
     )
 
     assert len(masks) == 4
-    for m in masks:
-        assert m.shape == (1, 256, 256)
-        assert m.max().item() == 0.0
+    mask = masks[0]
+    assert mask.shape == (1, 256, 256)
+    # Inverted convention: oval center is face (closer to 0), far corner stays background.
+    assert mask[0, 128, 128].item() < mask[0, 255, 255].item()
+    assert mask[0, 255, 255].item() == pytest.approx(1.0, abs=1e-3)
 
-    # Aliasing check: mutating one must not disturb the others.
+    others = [m.clone() for m in masks[1:]]
     masks[0].add_(1.0)
-    assert [m.max().item() for m in masks[1:]] == [0.0, 0.0, 0.0]
+    for current, previous in zip(masks[1:], others):
+        assert torch.equal(current, previous)
 
 
 def test_xseg_respected_when_frontal_face_is_heavily_occluded():
@@ -292,7 +343,11 @@ def test_xseg_ratio_uses_binarized_area_not_soft_probability_mass():
         torch.zeros((3, 256, 256)),
         amount=0,
         mouth=torch.zeros((1, 256, 256)),
-        parameters={},
+        parameters={
+            "SegGuardEnableToggle": True,
+            "SegGuardMinYawSlider": 40,
+            "SegGuardMinFaceRatioSlider": 30,
+        },
         yaw_deg=PROFILE_YAW,
     )
 
@@ -349,10 +404,7 @@ def _occluder_mask(params, yaw=55.0, fill=0.05):
 
 
 def test_seg_guard_defaults_match_module_constants():
-    """
-    Workspaces saved before these controls existed have no keys, and internal callers
-    pass none at all. Both must keep the previous always-on behaviour.
-    """
+    """Missing keys leave the safeguard off at the module thresholds."""
     from app.processors.face_masks import (
         _SEG_GUARD_MIN_ABS_YAW,
         _SEG_GUARD_MIN_FACE_RATIO,
@@ -361,7 +413,7 @@ def test_seg_guard_defaults_match_module_constants():
 
     for params in (None, {}):
         enabled, min_yaw, min_ratio = FaceMasks._seg_guard_settings(params)
-        assert enabled is True
+        assert enabled is False
         assert min_yaw == _SEG_GUARD_MIN_ABS_YAW
         assert min_ratio == pytest.approx(_SEG_GUARD_MIN_FACE_RATIO)
 
@@ -382,30 +434,66 @@ def test_seg_guard_toggle_off_restores_unguarded_behaviour():
 
 def test_seg_guard_min_face_area_zero_disables():
     """A mean can never be below 0, so 0% must behave as off."""
-    mask = _occluder_mask({"SegGuardMinFaceRatioSlider": 0})
+    mask = _occluder_mask(
+        {"SegGuardEnableToggle": True, "SegGuardMinFaceRatioSlider": 0}
+    )
     assert mask.min().item() == 0.0
 
 
 def test_seg_guard_respects_raised_min_angle():
     """At 55 deg of yaw, a 90 deg minimum must not fire."""
-    assert _occluder_mask({"SegGuardMinYawSlider": 90}, yaw=55.0).min().item() == 0.0
-    # ...but the same frame fires once the minimum drops below the actual angle.
-    assert _occluder_mask({"SegGuardMinYawSlider": 30}, yaw=55.0).min().item() == 1.0
+    assert (
+        _occluder_mask(
+            {"SegGuardEnableToggle": True, "SegGuardMinYawSlider": 90}, yaw=55.0
+        )
+        .min()
+        .item()
+        == 0.0
+    )
+    # A deep collapse past a lower minimum clears the mask (weight 1).
+    assert (
+        _occluder_mask(
+            {
+                "SegGuardEnableToggle": True,
+                "SegGuardMinYawSlider": 30,
+                "SegGuardMinFaceRatioSlider": 30,
+            },
+            yaw=55.0,
+        )
+        .min()
+        .item()
+        == 1.0
+    )
 
 
 def test_seg_guard_respects_lowered_min_face_area():
     """
-    A mask keeping 20% of the crop is a collapse at the 30% default but plausible at
-    a 10% setting, so the lower setting must leave the occluder alone.
+    A mask keeping 20% of the crop is a collapse at 30% but plausible at 10%.
+    The 30% case is a partial lift, not an all-clear mask.
     """
     assert (
-        _occluder_mask({"SegGuardMinFaceRatioSlider": 10}, fill=0.20).min().item()
+        _occluder_mask(
+            {
+                "SegGuardEnableToggle": True,
+                "SegGuardMinYawSlider": 40,
+                "SegGuardMinFaceRatioSlider": 10,
+            },
+            fill=0.20,
+        )
+        .min()
+        .item()
         == 0.0
     )
-    assert (
-        _occluder_mask({"SegGuardMinFaceRatioSlider": 30}, fill=0.20).min().item()
-        == 1.0
+    partial = _occluder_mask(
+        {
+            "SegGuardEnableToggle": True,
+            "SegGuardMinYawSlider": 50,
+            "SegGuardMinFaceRatioSlider": 30,
+        },
+        yaw=70.0,
+        fill=0.20,
     )
+    assert 0.0 < partial.min().item() < 1.0
 
 
 def test_seg_guard_settings_are_exposed_in_the_ui():

@@ -434,3 +434,51 @@ def test_list_jobs_nonexistent_dir(tmp_path):
     # No "jobs" subdir created — get_jobs_dir will create it (empty) → returns []
     result = list_jobs(_mock_mw(tmp_path))
     assert result == []
+
+
+def test_restore_job_selected_face_marks_the_saved_face():
+    from app.ui.widgets.actions.job_manager_actions import _restore_job_selected_face
+
+    face_a = MagicMock()
+    face_b = MagicMock()
+    mw = MagicMock()
+    mw.target_faces = {"a": face_a, "b": face_b}
+    mw.cur_selected_target_face_button = None
+    mw.selected_target_face_id = None
+
+    _restore_job_selected_face(mw, {"selected_target_face_id": "b"})
+
+    assert mw.selected_target_face_id == "b"
+    assert mw.cur_selected_target_face_button is face_b
+    face_b.setChecked.assert_called_once_with(True)
+    face_a.setChecked.assert_not_called()
+
+
+def test_restore_job_selected_face_leaves_selection_alone_without_a_saved_id():
+    from app.ui.widgets.actions.job_manager_actions import _restore_job_selected_face
+
+    face_a = MagicMock()
+    mw = MagicMock()
+    mw.target_faces = {"a": face_a}
+    mw.cur_selected_target_face_button = None
+    mw.selected_target_face_id = None
+
+    _restore_job_selected_face(mw, {})
+
+    assert mw.selected_target_face_id is None
+    assert mw.cur_selected_target_face_button is None
+    face_a.setChecked.assert_not_called()
+
+
+def test_restore_job_selected_face_ignores_an_unknown_id():
+    from app.ui.widgets.actions.job_manager_actions import _restore_job_selected_face
+
+    mw = MagicMock()
+    mw.target_faces = {}
+    mw.cur_selected_target_face_button = None
+    mw.selected_target_face_id = None
+
+    _restore_job_selected_face(mw, {"selected_target_face_id": "missing"})
+
+    assert mw.selected_target_face_id is None
+    assert mw.cur_selected_target_face_button is None

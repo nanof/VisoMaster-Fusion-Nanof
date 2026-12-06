@@ -1,12 +1,13 @@
-import contextlib
 import threading
 import weakref
 import os
 import subprocess as sp
 import gc
 import traceback
-import multiprocessing
+import json
 import re
+import sys
+import tempfile
 import time
 from typing import Any, Dict, TYPE_CHECKING, Optional, Tuple
 from PIL import Image
@@ -26,6 +27,7 @@ from app.processors.ort_io_dtype_utils import (
     normalize_ort_bind_device_type,
     resolve_session_io_dtype_maps,
 )
+from app.processors.ort_arena_shrink import OrtArenaShrink
 from app.processors.trt_dynamic_batch_profiles import (
     merge_tensorrt_dynamic_shape_profiles,
 )
@@ -68,7 +70,9 @@ from app.processors.face_editors import FaceEditors
 from app.processors.face_reaging import FaceReaging
 from app.processors.perform_recast import PerformRecast
 from app.processors.utils.dfm_model import DFMModel
+from app.helpers.build_progress import BuildTimeStore, StageTracker
 from app.processors.models_data import (
+    models_dir,
     models_list,
     models_trt_list,
     arcface_mapping_model_dict,
@@ -353,6 +357,10 @@ _TRT_REL_ENGINE_CACHE_DIR = "engines"
 _TRT_REL_TIMING_CACHE_FILE = "trt_timing.cache"
 
 
+class _TrtBuildCancelled(RuntimeError):
+    """The user cancelled an in-progress TensorRT engine build."""
+
+
 class ModelsProcessor(QtCore.QObject):
     """
     Central hub for managing AI models (ONNX, TensorRT, PyTorch).
@@ -371,6 +379,11 @@ class ModelsProcessor(QtCore.QObject):
     show_build_dialog = QtCore.Signal(str, str)
     # Signal to request the GUI thread to hide the build dialog
     hide_build_dialog = QtCore.Signal()
+    # Rich engine-build dialog: title, model label, expected seconds, build number.
+    build_dialog_show = QtCore.Signal(str, str, float, int)
+    build_dialog_log = QtCore.Signal(str)
+    build_dialog_stage = QtCore.Signal(str)
+    build_dialog_hide = QtCore.Signal()
 
     def __init__(self, main_window: "MainWindow", device="cuda"):
         """
@@ -410,6 +423,19 @@ class ModelsProcessor(QtCore.QObject):
         self.ort_cuda_inference_lock = threading.Lock()
         self._ort_cuda_device_locks: dict[int, threading.Lock] = {}
         self._ort_cuda_device_locks_mutex = threading.Lock()
+        self._ort_arena_shrink = OrtArenaShrink()
+        # TensorRT engine-build dialog. Created lazily on the GUI thread.
+        self._trt_build_dialog = None
+        self._build_cancel_event = threading.Event()
+        self._probe_pumping = False
+        self._trt_build_session_count = 0
+        self._build_time_store = BuildTimeStore(
+            os.path.join(str(models_dir), "trt_build_times.json")
+        )
+        self.build_dialog_show.connect(self._on_build_dialog_show)
+        self.build_dialog_log.connect(self._on_build_dialog_log)
+        self.build_dialog_stage.connect(self._on_build_dialog_stage)
+        self.build_dialog_hide.connect(self._on_build_dialog_hide)
         # Optional: one lock per InferenceSession when VISIOMASTER_ORT_PER_SESSION_LOCK=1
         # (experimental — may improve overlap across workers; test for CUDA instability).
         self._ort_session_inference_locks: "weakref.WeakKeyDictionary" = (
@@ -829,6 +855,255 @@ class ModelsProcessor(QtCore.QObject):
             traceback.print_exc()
             return onnx_path
 
+    # --- TensorRT build progress dialog ---
+    # Slots stay on this QObject so a worker-thread emit is queued onto the
+    # GUI thread that owns ModelsProcessor.
+
+    def present_simple_build_dialog(self, title: str, text: str) -> None:
+        """Show the build dialog for a step that cannot be cancelled."""
+        self._on_build_dialog_show(title, text, -1.0, 0)
+
+    @QtCore.Slot(str, str, float, int)
+    def _on_build_dialog_show(
+        self, title: str, model_label: str, expected_seconds: float, build_number: int
+    ) -> None:
+        if self._trt_build_dialog is None:
+            from app.ui.widgets.trt_build_dialog import TrtBuildDialog
+
+            self._trt_build_dialog = TrtBuildDialog(self.main_window)
+            self._trt_build_dialog.cancel_requested.connect(
+                self._build_cancel_event.set
+            )
+        self._build_cancel_event.clear()
+        self._trt_build_dialog.start_build(
+            title, model_label, expected_seconds, build_number
+        )
+
+    @QtCore.Slot(str)
+    def _on_build_dialog_log(self, line: str) -> None:
+        if self._trt_build_dialog is not None:
+            self._trt_build_dialog.append_log_line(line)
+
+    @QtCore.Slot(str)
+    def _on_build_dialog_stage(self, stage_label: str) -> None:
+        if self._trt_build_dialog is not None:
+            self._trt_build_dialog.set_stage(stage_label)
+
+    @QtCore.Slot()
+    def _on_build_dialog_hide(self) -> None:
+        if self._trt_build_dialog is not None:
+            self._trt_build_dialog.finish()
+
+    @staticmethod
+    def _terminate_probe(probe_process) -> None:
+        """Terminate a probe subprocess, escalating to kill() if needed."""
+        probe_process.terminate()
+        try:
+            probe_process.wait(timeout=10)
+        except sp.TimeoutExpired:
+            probe_process.kill()
+            try:
+                probe_process.wait(timeout=10)
+            except sp.TimeoutExpired:
+                pass
+
+    def _json_safe(self, value: Any) -> Any:
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        if isinstance(value, dict):
+            return {str(key): self._json_safe(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._json_safe(item) for item in value]
+        return str(value)
+
+    def _run_build_probe(
+        self,
+        onnx_path: str,
+        providers_list: list,
+        trt_options: Dict[str, Any],
+        session_options_dict: Dict[str, Any],
+        model_name: str,
+        timeout_seconds: int = 900,
+    ) -> int:
+        """Run ``_probe_onnx_model_worker`` in a subprocess with a stdout pipe.
+
+        Returns the probe exit code (0 = cache built). Log lines are printed
+        and forwarded to the progress dialog. Cancel and the timeout both
+        stop the process.
+        """
+        config = {
+            "model_path": onnx_path,
+            "providers": self._json_safe(providers_list),
+            "trt_options": self._json_safe(trt_options),
+            "session_options": self._json_safe(session_options_dict),
+        }
+        config_path = None
+        probe_process = None
+        self._probe_pumping = True
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".json",
+                prefix="vm_probe_",
+                delete=False,
+                encoding="utf-8",
+            ) as handle:
+                json.dump(config, handle)
+                config_path = handle.name
+
+            runner_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "trt_probe_launch.py"
+            )
+            repo_root = os.path.abspath(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+            )
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            pythonpath = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                repo_root + (os.pathsep + pythonpath if pythonpath else "")
+            )
+            probe_process = sp.Popen(
+                [sys.executable, "-u", runner_path, config_path],
+                stdout=sp.PIPE,
+                stderr=sp.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=repo_root,
+                env=env,
+            )
+            stage_tracker = StageTracker()
+
+            def _pump_output() -> None:
+                assert probe_process.stdout is not None
+                for line in probe_process.stdout:
+                    stripped = line.rstrip("\r\n")
+                    print(stripped, flush=True)
+                    self.build_dialog_log.emit(stripped)
+                    new_stage = stage_tracker.update(stripped)
+                    if new_stage is not None:
+                        self.build_dialog_stage.emit(new_stage)
+
+            reader = threading.Thread(target=_pump_output, daemon=True)
+            reader.start()
+
+            deadline = time.monotonic() + timeout_seconds
+            app = QtCore.QCoreApplication.instance()
+            on_gui_thread = (
+                app is not None and QtCore.QThread.currentThread() == app.thread()
+            )
+            while probe_process.poll() is None:
+                if self._build_cancel_event.is_set():
+                    print(f"[INFO] Engine build for {model_name} cancelled by user.")
+                    self._terminate_probe(probe_process)
+                    self._clean_tensorrt_cache(onnx_path, trt_options)
+                    raise _TrtBuildCancelled(
+                        "TensorRT engine build cancelled by user."
+                    )
+                if time.monotonic() > deadline:
+                    print(
+                        f"[ERROR] Probe process for {model_name} timed out! Terminating."
+                    )
+                    self._terminate_probe(probe_process)
+                    print(
+                        f"[INFO] Cleaning up TensorRT cache for {model_name} "
+                        "after timeout..."
+                    )
+                    self._clean_tensorrt_cache(onnx_path, trt_options)
+                    raise RuntimeError("TensorRT Engine build timed out.")
+                if on_gui_thread:
+                    QtCore.QCoreApplication.processEvents()
+                time.sleep(0.1)
+
+            reader.join(timeout=5)
+            if self._build_cancel_event.is_set():
+                print(f"[INFO] Engine build for {model_name} cancelled by user.")
+                self._clean_tensorrt_cache(onnx_path, trt_options)
+                raise _TrtBuildCancelled("TensorRT engine build cancelled by user.")
+            return (
+                probe_process.returncode if probe_process.returncode is not None else 1
+            )
+        finally:
+            self._probe_pumping = False
+            if probe_process is not None and probe_process.poll() is None:
+                self._terminate_probe(probe_process)
+            if config_path:
+                try:
+                    os.remove(config_path)
+                except OSError:
+                    pass
+
+    def _clean_tensorrt_cache(self, onnx_path: str, trt_options: Dict[str, Any]) -> None:
+        """Delete a partial engine cache for one model so a retry can rebuild it."""
+        context_dir = trt_options.get("trt_ep_context_file_path") or trt_options.get(
+            "trt_engine_cache_path", "tensorrt-engines"
+        )
+        context_dir = os.path.abspath(str(context_dir))
+        engine_dir_opt = str(
+            trt_options.get("trt_engine_cache_path") or _TRT_REL_ENGINE_CACHE_DIR
+        )
+        if os.path.isabs(engine_dir_opt):
+            search_dirs = [context_dir, engine_dir_opt]
+        else:
+            search_dirs = [context_dir, os.path.join(context_dir, engine_dir_opt)]
+        search_dirs = list(dict.fromkeys(search_dirs))
+
+        prefixes: list[str] = []
+        explicit_prefix = trt_options.get("trt_engine_cache_prefix")
+        if explicit_prefix:
+            prefixes.append(str(explicit_prefix))
+        base_onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
+        if base_onnx_name:
+            prefixes.append(base_onnx_name)
+        prefixes = list(dict.fromkeys(prefixes))
+        if not prefixes:
+            return
+
+        engine_paths: list[str] = []
+        for directory in search_dirs:
+            for prefix in prefixes:
+                ctx_file_path = os.path.join(directory, f"{prefix}_ctx.onnx")
+                if os.path.isfile(ctx_file_path):
+                    try:
+                        with open(ctx_file_path, "rb") as handle:
+                            content = handle.read()
+                        match = re.search(rb"[A-Za-z0-9_.-]+\.engine", content)
+                        if match:
+                            engine_name = match.group(0).decode("utf-8")
+                            for folder in search_dirs:
+                                engine_paths.append(os.path.join(folder, engine_name))
+                    except OSError as exc:
+                        print(
+                            f"[WARN] Could not read context file {ctx_file_path}: {exc}"
+                        )
+                    try:
+                        os.remove(ctx_file_path)
+                        print(f"[INFO] Deleted TensorRT context file: {ctx_file_path}")
+                    except OSError as exc:
+                        print(f"[WARN] Failed to delete {ctx_file_path}: {exc}")
+            if not os.path.isdir(directory):
+                continue
+            try:
+                names = os.listdir(directory)
+            except OSError as exc:
+                print(f"[WARN] Failed to list {directory}: {exc}")
+                continue
+            for file_name in names:
+                if not any(file_name.startswith(prefix) for prefix in prefixes):
+                    continue
+                if file_name.endswith((".engine", ".profile", ".timing", ".cache")):
+                    engine_paths.append(os.path.join(directory, file_name))
+
+        for engine_path in dict.fromkeys(engine_paths):
+            if os.path.isfile(engine_path):
+                try:
+                    os.remove(engine_path)
+                    print(f"[INFO] Deleted TensorRT cache file: {engine_path}")
+                except OSError as exc:
+                    print(f"[WARN] Failed to delete {engine_path}: {exc}")
+
     def _check_tensorrt_cache(
         self,
         model_name: str,
@@ -1105,6 +1380,12 @@ class ModelsProcessor(QtCore.QObject):
         Loads an AI model (ONNX) with thread safety.
         Handles checking for existing TensorRT caches and launching the build probe if needed.
         """
+        if self._probe_pumping:
+            print(
+                "[INFO] Ignoring a model load while a TensorRT engine build is running.",
+                flush=True,
+            )
+            return None
         storage_key_peek = self._ort_session_storage_key(model_name)
         # Only reclaim soft-retired sessions when VRAM headroom is low (keep grace otherwise).
         if (
@@ -1295,21 +1576,26 @@ class ModelsProcessor(QtCore.QObject):
                         )
 
                         try:
-                            # We emit signals to ask the main GUI thread to show the dialog.
-                            dialog_title = "Building TensorRT Cache"
-                            dialog_text = (
-                                f"Building TensorRT engine cache for:\n"
-                                f"{os.path.basename(onnx_path)}\n\n"
-                                f"This may take several minutes.\n"
-                                f"The application will continue once finished."
-                            )
-
-                            # The trt engine build worker process use this SessionOptions
-                            # to use only 1 thread for building engines
+                            # The probe worker uses one thread while it builds the engine.
                             sess_options_dict = {"intra_op_num_threads": 1}
+                            current_providers_list = [
+                                p[0] if isinstance(p, tuple) else p
+                                for p in providers_for_model
+                            ]
 
-                            # Ask the main thread to show the dialog
-                            self.show_build_dialog.emit(dialog_title, dialog_text)
+                            self._trt_build_session_count += 1
+                            expected_seconds = (
+                                self._build_time_store.expected_seconds(model_name)
+                                or -1.0
+                            )
+                            self.build_dialog_show.emit(
+                                "Building TensorRT Cache",
+                                "Building TensorRT engine cache for:\n"
+                                f"{os.path.basename(onnx_path)}",
+                                float(expected_seconds),
+                                self._trt_build_session_count,
+                            )
+                            build_was_triggered = True
 
                             probe_successful = False
                             last_exit_code = None
@@ -1319,66 +1605,62 @@ class ModelsProcessor(QtCore.QObject):
                                 print(
                                     f"[INFO] Probe attempt {attempt + 1} of {max_retries} for {model_name}..."
                                 )
+                                if attempt > 0:
+                                    self.build_dialog_stage.emit(
+                                        f"Retrying the build (attempt {attempt + 1} of {max_retries})..."
+                                    )
 
-                                # Use 'spawn' context for CUDA/TRT safety
-                                ctx = multiprocessing.get_context("spawn")
-                                # Use the 'providers' variable
-                                current_providers_list = [
-                                    p[0] if isinstance(p, tuple) else p
-                                    for p in providers_for_model
-                                ]
-                                probe_process = ctx.Process(
-                                    target=_probe_onnx_model_worker,
-                                    args=(
+                                exitcode = 1
+                                build_started = time.monotonic()
+                                try:
+                                    exitcode = self._run_build_probe(
                                         onnx_path,
                                         current_providers_list,
-                                        model_trt_options,  # On passe les options dynamiques
+                                        model_trt_options,
                                         sess_options_dict,
-                                    ),
-                                )
-
-                                try:
-                                    probe_process.start()
-                                    build_was_triggered = True
-
-                                    # Force timeout at 15Min if the compilator silently crashed, enabling app to stay alive
-                                    probe_process.join(timeout=900)
-
-                                    if probe_process.is_alive():
-                                        print(
-                                            f"[ERROR] Probe process for {model_name} timed out! Terminating."
-                                        )
-                                        probe_process.terminate()
-                                        probe_process.join()
-                                        raise RuntimeError(
-                                            "TensorRT Engine build timed out."
-                                        )
+                                        model_name,
+                                        timeout_seconds=900,
+                                    )
+                                except _TrtBuildCancelled:
+                                    raise
                                 except Exception as e:
                                     print(f"[ERROR] Process execution failed: {e}")
-
-                                # Process finished, get exit code
-                                exitcode = probe_process.exitcode
+                                    exitcode = 1
                                 last_exit_code = exitcode
 
                                 if exitcode == 0:
+                                    self._build_time_store.record(
+                                        model_name, time.monotonic() - build_started
+                                    )
+                                    self.build_dialog_stage.emit(
+                                        "Loading the built engine into the app..."
+                                    )
                                     print(
                                         f"[INFO] Probe successful for {model_name}. Cache should be built."
                                     )
                                     probe_successful = True
-                                    break  # Exit the retry loop on success
-                                else:
-                                    print(
-                                        f"[WARN] Probe attempt {attempt + 1} failed with exit code {exitcode}."
-                                    )
-                                    if attempt < max_retries - 1:
-                                        print("[INFO] Retrying in 2 seconds...")
-                                        time.sleep(2.0)
+                                    break
+                                print(
+                                    f"[WARN] Probe attempt {attempt + 1} failed with exit code {exitcode}."
+                                )
+                                self._clean_tensorrt_cache(onnx_path, model_trt_options)
+                                if attempt < max_retries - 1:
+                                    print("[INFO] Retrying in 2 seconds...")
+                                    time.sleep(2.0)
 
                             if not probe_successful:
                                 raise RuntimeError(
                                     f"[ERROR] ONNX/TensorRT probe process failed after {max_retries} attempts. Last exit code: {last_exit_code}"
                                 )
 
+                        except _TrtBuildCancelled:
+                            if build_was_triggered:
+                                self.hide_build_dialog.emit()
+                            print(
+                                f"[INFO] TensorRT engine build for {model_name} was cancelled."
+                            )
+                            self.models[storage_key] = None
+                            return None
                         except Exception:
                             # MP-05: only emit hide_build_dialog when build was triggered
                             if build_was_triggered:
@@ -2398,10 +2680,41 @@ class ModelsProcessor(QtCore.QObject):
             self._ort_lock_held_s_accum = 0.0
             self._ort_inference_calls = 0
 
+    def request_ort_arena_shrink(self) -> None:
+        """Ask each CUDA session to release unused arena memory on its next run.
+
+        No-op unless the active provider is CUDA. TensorRT and CPU do not keep
+        this arena.
+        """
+        self._ort_arena_shrink.request(enabled=self.provider_name == "CUDA")
+
+    def _take_ort_arena_shrink_options(self, session: Any) -> Any:
+        """RunOptions that shrink this session once per shrink request, or None."""
+
+        def _make(gpu_id: int) -> Any:
+            run_options = onnxruntime.RunOptions()
+            run_options.add_run_config_entry(
+                "memory.enable_memory_arena_shrinkage", f"gpu:{gpu_id}"
+            )
+            return run_options
+
+        return self._ort_arena_shrink.take_options(
+            session,
+            gpu_id=int(self.get_compute_cuda_device_id()),
+            make_options=_make,
+        )
+
+    def _run_session_iobinding(self, session: Any, io_binding: Any) -> None:
+        run_options = self._take_ort_arena_shrink_options(session)
+        if run_options is None:
+            session.run_with_iobinding(io_binding)
+        else:
+            session.run_with_iobinding(io_binding, run_options)
+
     def run_session_with_iobinding(self, session, io_binding) -> None:
         """Run ORT with IO binding; serialized on CUDA (global or per-session)."""
         if self.device != "cuda":
-            session.run_with_iobinding(io_binding)
+            self._run_session_iobinding(session, io_binding)
             return
         metrics_on = _env_truthy("VISIOMASTER_PIPELINE_METRICS")
         try:
@@ -2426,7 +2739,7 @@ class ModelsProcessor(QtCore.QObject):
         _dev_before = self.device_used_gb() if _vram_dbg else 0.0
         try:
             with torch.cuda.device(active_gpu_id):
-                session.run_with_iobinding(io_binding)
+                self._run_session_iobinding(session, io_binding)
         finally:
             if _vram_dbg:
                 _dev_after = self.device_used_gb()
@@ -2531,6 +2844,7 @@ class ModelsProcessor(QtCore.QObject):
         """
         print("[INFO] Clearing GPU Memory: Unloading all models...")
         self.main_window.video_processor.stop_processing()  # Ensure no workers are active
+        self.request_ort_arena_shrink()
 
         # Set the force_unload flag to bypass the 'KeepModelsAlive' check
         self.force_unload_in_progress = True

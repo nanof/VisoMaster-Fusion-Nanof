@@ -2306,6 +2306,20 @@ def handle_auto_load_target_folder_toggle(main_window: "MainWindow", enabled: bo
     from app.ui.widgets.actions import list_view_actions
 
     enabled = bool(enabled)
+    control = getattr(main_window, "control", None)
+    if isinstance(control, dict):
+        control["AutoLoadTargetFolderToggle"] = enabled
+    if not enabled:
+        recursive_widget = None
+        widgets = getattr(main_window, "parameter_widgets", None)
+        if isinstance(widgets, dict):
+            recursive_widget = widgets.get("AutoLoadTargetFolderRecursiveToggle")
+        if recursive_widget is not None and bool(recursive_widget.isChecked()):
+            recursive_widget.blockSignals(True)
+            recursive_widget.setChecked(False)
+            recursive_widget.blockSignals(False)
+        if isinstance(control, dict):
+            control["AutoLoadTargetFolderRecursiveToggle"] = False
 
     # Restore path into the line edit if only last_target_media_folder_path is set
     if enabled:
@@ -2327,12 +2341,13 @@ def handle_auto_load_target_folder_recursive_toggle(
 ):
     from app.ui.widgets.actions import list_view_actions
 
-    del enabled
-    auto_enabled = bool(
-        (getattr(main_window, "control", None) or {}).get(
-            "AutoLoadTargetFolderToggle", False
-        )
-    )
+    control = getattr(main_window, "control", None)
+    if not isinstance(control, dict):
+        return
+    control["AutoLoadTargetFolderRecursiveToggle"] = bool(enabled)
+    auto_enabled = bool(control.get("AutoLoadTargetFolderToggle", False))
+    if not auto_enabled:
+        control["AutoLoadTargetFolderRecursiveToggle"] = False
     list_view_actions.set_target_folder_auto_watch(main_window, auto_enabled)
 
 

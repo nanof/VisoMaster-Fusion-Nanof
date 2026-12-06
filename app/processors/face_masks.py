@@ -21,13 +21,16 @@ _VGG_STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 logger = logging.getLogger(__name__)
 
 # Occluder and DFL XSeg can collapse on extreme profiles and zero the swap mask.
-# Bypass only when BOTH an extreme angle and a collapsed face area are present:
+# Rescue only when BOTH an extreme angle and a collapsed face area are present:
 # a low face ratio on a frontal face is also what a real hand/microphone looks like.
 # yaw_deg is degrees away from the camera (5-landmark pseudo-degrees, or YawNet
 # folded by yaw_from_frontal). 0 is frontal and ~90 is profile on both scales.
 # These defaults are a plausible guess, NOT CALIBRATED against real footage.
-_SEG_GUARD_MIN_ABS_YAW = 40.0
-_SEG_GUARD_MIN_FACE_RATIO = 0.30
+# The safeguard is off unless the user turns it on.
+_SEG_GUARD_MIN_ABS_YAW = 60.0
+_SEG_GUARD_MIN_FACE_RATIO = 0.10
+# Degrees over which the safeguard ramps up above _SEG_GUARD_MIN_ABS_YAW.
+_SEG_GUARD_YAW_RAMP_DEG = 15.0
 
 
 class FaceMasks:
@@ -1533,9 +1536,13 @@ class FaceMasks:
 
     @staticmethod
     def _seg_guard_settings(parameters: dict | None) -> tuple[bool, float, float]:
-        """UI overrides, with module defaults when the keys are absent."""
+        """UI overrides, with module defaults when the keys are absent.
+
+        Disabled by default so a missing key does not alter Occluder or XSeg.
+        Min Face Area is a UI percentage and is returned as a 0..1 fraction.
+        """
         p = parameters or {}
-        enabled = bool(p.get("SegGuardEnableToggle", True))
+        enabled = bool(p.get("SegGuardEnableToggle", False))
         min_yaw = float(p.get("SegGuardMinYawSlider", _SEG_GUARD_MIN_ABS_YAW))
         min_ratio = (
             float(
@@ -1549,38 +1556,60 @@ class FaceMasks:
         return enabled, min_yaw, min_ratio
 
     @staticmethod
+    def _seg_guard_weight(
+        face_mask: torch.Tensor,
+        yaw_deg: float | None,
+        model: str,
+        parameters: dict | None = None,
+    ) -> float:
+        """Continuous rescue weight in [0, 1] for a collapsed profile mask.
+
+        face_mask must be binarized with 1 = face, so mean() is an area fraction.
+        yaw_deg None keeps the model's own output. Frontal frames return before
+        the device sync in .item().
+        """
+        enabled, min_yaw, min_ratio = FaceMasks._seg_guard_settings(parameters)
+        if not enabled or min_ratio <= 0.0:
+            return 0.0
+        if yaw_deg is None or abs(yaw_deg) < min_yaw:
+            return 0.0
+
+        face_ratio = float(face_mask.mean().item())
+        if face_ratio >= min_ratio:
+            return 0.0
+
+        ratio_span = max(min_ratio * 0.5, 1e-4)
+        w_ratio = min(max((min_ratio - face_ratio) / ratio_span, 0.0), 1.0)
+        if w_ratio >= 0.8 or _SEG_GUARD_YAW_RAMP_DEG <= 0.0:
+            w_yaw = 1.0
+        else:
+            yaw_excess = max(0.0, abs(float(yaw_deg)) - min_yaw)
+            w_yaw = min(1.0, 0.35 + 0.65 * (yaw_excess / _SEG_GUARD_YAW_RAMP_DEG))
+
+        weight = round(w_yaw * w_ratio, 4)
+        logger.debug(
+            "%s safeguard active (weight=%.2f): face ratio %.3f < %.2f at yaw %.1f deg "
+            "(min angle %.1f).",
+            model,
+            weight,
+            face_ratio,
+            min_ratio,
+            yaw_deg,
+            min_yaw,
+        )
+        return weight
+
+    @staticmethod
     def _seg_model_degraded(
         face_mask: torch.Tensor,
         yaw_deg: float | None,
         model: str,
         parameters: dict | None = None,
     ) -> bool:
-        """
-        True when a segmentation model collapsed on an extreme head angle.
-
-        face_mask must be binarized with 1 = face. yaw_deg None never bypasses.
-        Frontal frames return before the device sync in .item().
-        """
-        enabled, min_yaw, min_ratio = FaceMasks._seg_guard_settings(parameters)
-        if not enabled or min_ratio <= 0.0:
-            return False
-        if yaw_deg is None or abs(yaw_deg) < min_yaw:
-            return False
-
-        face_ratio = face_mask.mean().item()
-        if face_ratio >= min_ratio:
-            return False
-
-        logger.debug(
-            "%s bypassed: face ratio %.3f < %.2f at yaw %.1f deg (min angle %.1f; "
-            "model likely collapsed on profile); applying swap unmasked for this frame.",
-            model,
-            face_ratio,
-            min_ratio,
-            yaw_deg,
-            min_yaw,
+        """True when the profile safeguard would reinforce this mask."""
+        return (
+            FaceMasks._seg_guard_weight(face_mask, yaw_deg, model, parameters) > 0.0
         )
-        return True
 
     @torch.no_grad()
     def apply_occlusion(
@@ -1595,8 +1624,9 @@ class FaceMasks:
         Runs the Occluder model to mask out obstacles (hands, microphones, etc.).
         Includes logic to protect the inner mouth (tongue/teeth) from being occluded.
 
-        If the model collapses on an extreme profile it is bypassed and a full clear
-        mask (1.0) is returned. Pass yaw_deg to enable that guard.
+        If the model collapses on an extreme profile, the mask is lifted toward
+        fully clear by the safeguard weight. A weight of 1 returns a full clear
+        mask before morphology. Pass yaw_deg to enable that guard.
         """
         img = img.to(
             dtype=torch.float32,
@@ -1632,7 +1662,10 @@ class FaceMasks:
         # Binarize: True(1) = Face, False(0) = Occlusion
         outpred_binary = (outpred > 0).type(torch.float32)
 
-        if self._seg_model_degraded(outpred_binary, yaw_deg, "Occluder", parameters):
+        guard_weight = self._seg_guard_weight(
+            outpred_binary, yaw_deg, "Occluder", parameters
+        )
+        if guard_weight >= 1.0:
             return torch.ones_like(outpred_binary).unsqueeze(0)
 
         outpred = torch.unsqueeze(outpred_binary, 0)
@@ -1702,6 +1735,9 @@ class FaceMasks:
         if protected_mouth_region is not None:
             # Explicit float cast to avoid boolean subtraction error
             outpred = outpred * (1.0 - protected_mouth_region.float())
+
+        if guard_weight > 0.0:
+            outpred = outpred + guard_weight * (1.0 - outpred)
 
         return outpred
 
@@ -1842,7 +1878,7 @@ class FaceMasks:
         """
         Runs DFL XSeg. Returned masks use 0 = Face and 1 = background/obstacle.
 
-        Pass yaw_deg to enable the profile-collapse bypass.
+        Pass yaw_deg to reinforce a collapsed profile mask with a soft inner-face oval.
         """
         import cv2
 
@@ -1877,14 +1913,26 @@ class FaceMasks:
         outpred = torch.clamp(outpred, min=0.0, max=1.0)
         outpred[outpred < 0.1] = 0
 
-        if self._seg_model_degraded(
+        # Measure binarized area, then blend a collapsed profile toward a soft
+        # inner-face oval before Size/Blur/Mouth. Returning four zero masks here
+        # used to skip that pipeline and sample the crop corners.
+        guard_weight = self._seg_guard_weight(
             (outpred > 0.5).type(torch.float32), yaw_deg, "DFL XSeg", parameters
-        ):
-            bypass = [
-                torch.zeros((1, 256, 256), dtype=torch.float32, device=dev)
-                for _ in range(4)
-            ]
-            return bypass[0], bypass[1], bypass[2], bypass[3]
+        )
+        if guard_weight > 0.0:
+            fallback_face = (
+                self.soft_oval_mask(
+                    256,
+                    256,
+                    center=(128, 128),
+                    radius_x=88,
+                    radius_y=108,
+                    feather_radius=20,
+                )
+                .to(device=outpred.device, dtype=outpred.dtype)
+                .squeeze()
+            )
+            outpred = torch.maximum(outpred, fallback_face * guard_weight)
 
         # Invert: Face becomes 0, Background/Obstacles become 1
         outpred = 1.0 - outpred

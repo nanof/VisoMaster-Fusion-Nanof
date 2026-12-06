@@ -30,6 +30,7 @@ LAYOUT_SOURCES = (
 _SPEC_FIELDS = (
     "default", "min_value", "max_value", "options", "decimals", "step",
     "label", "help", "parentToggle", "requiredToggleValue", "parentSelection", "requiredSelectionValue",
+    "type",
 )
 # Tab of the VisoMaster UI that shows each layout.
 LAYOUT_TABS = {
@@ -291,7 +292,7 @@ def from_layouts(layouts: Iterable[tuple[str, dict, str]], source: str = "live")
             if not isinstance(widgets, dict):
                 continue
             for key, spec in widgets.items():
-                if isinstance(key, str) and isinstance(spec, dict):
+                if isinstance(key, str) and isinstance(spec, dict) and spec.get("type") != "separator":
                     schema.entries[key] = _entry(key, spec, scope, layout_name, str(group))
     return schema
 

@@ -18,6 +18,7 @@ from app.ui.widgets.actions import layout_actions
 from app.ui.widgets.actions import video_control_actions
 from app.ui.widgets.actions.video_seek_actions import CompositeTimelineWidget
 from app.ui.widgets.actions import filter_actions
+from app.ui.widgets.actions import frame_step_actions
 from app.ui.widgets.actions import screenshot_actions
 from app.ui.widgets.actions import save_load_actions
 from app.ui.widgets.actions import list_view_actions
@@ -637,6 +638,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self._install_media_controls_layout()
         self._install_compare_mask_toggle_buttons()
         self._install_media_controls_separator()
+        frame_step_actions.add_frame_step_controls(self)
         screenshot_actions.add_screenshot_controls(self)
         self.verticalSpacer.changeSize(
             20,
@@ -747,6 +749,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # widget_actions.add_groupbox_and_widgets_from_layout_map(self)
 
         job_manager_actions.setup_job_manager_ui(self)
+        self._constrain_job_manager_min_width()
 
         # Connect Denoiser Mode SelectionBox signals to update visibility
         denoiser_mode_before_combo = self.parameter_widgets.get(
@@ -1016,15 +1019,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Slot to show or update the TensorRT build progress dialog.
         This function is guaranteed to run in the main GUI thread.
         """
-        if self.build_progress_dialog:
-            self.build_progress_dialog.setWindowTitle(title)
-            self.build_progress_dialog.setLabelText(text)
-            self.build_progress_dialog.show()
-            # Force the GUI to update immediately. User input stays queued so a
-            # pending mouse release is not stolen from the widget that owns it.
-            QtCore.QCoreApplication.processEvents(
-                QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
-            )
+        self.models_processor.present_simple_build_dialog(title, text)
+        # Force the GUI to update immediately. User input stays queued so a
+        # pending mouse release is not stolen from the widget that owns it.
+        QtCore.QCoreApplication.processEvents(
+            QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+        )
 
     @QtCore.Slot()
     def hide_build_dialog(self):
@@ -1032,6 +1032,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Slot to hide the TensorRT build progress dialog.
         This function is guaranteed to run in the main GUI thread.
         """
+        self.models_processor._on_build_dialog_hide()
         if self.build_progress_dialog:
             self.build_progress_dialog.close()
 
@@ -1445,6 +1446,38 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.mediaControlsMainLayout.setSpacing(12)
         self._sync_media_controls_balance()
 
+    def _constrain_job_manager_min_width(self):
+        """Keep the job dock from forcing a wide left pane when it is visible."""
+        dock = getattr(self, "jobManagerDockWidget", None)
+        if dock is None:
+            return
+        dock.setMinimumWidth(80)
+        contents = dock.widget()
+        if contents is not None:
+            contents.setMinimumWidth(80)
+            contents.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Preferred,
+                QtWidgets.QSizePolicy.Policy.Preferred,
+            )
+        for btn_name in (
+            "addJobButton",
+            "loadJobButton",
+            "deleteJobButton",
+            "refreshJobListButton",
+            "buttonProcessAll",
+            "buttonProcessSelected",
+        ):
+            btn = getattr(self, btn_name, None)
+            if btn is None:
+                continue
+            btn.setMinimumWidth(0)
+            policy = btn.sizePolicy()
+            policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Policy.Minimum)
+            btn.setSizePolicy(policy)
+        job_list = getattr(self, "jobQueueList", None)
+        if job_list is not None:
+            job_list.setMinimumWidth(0)
+
     def _install_preview_faces_splitter(self):
         """Resizable split between preview+controls and faces strip; sizes persist in workspace."""
         if getattr(self, "_preview_faces_splitter", None) is not None:
@@ -1526,8 +1559,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.mediaControlsViewportWidget
         )
         self.mediaControlsCenterWidget.setObjectName("mediaControlsCenterWidget")
+        # Preferred (not Fixed) so the row can shrink to its minimum size hint;
+        # a Fixed row pins the window width and blocks dock/pane resizing.
         self.mediaControlsCenterWidget.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed
+            QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed
         )
         self.mediaControlsCenterLayout = QtWidgets.QHBoxLayout(
             self.mediaControlsCenterWidget
@@ -1977,10 +2012,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self._sync_media_controls_balance()
 
     def _sync_media_controls_balance(self):
-        """Keep the centered media controls minimum width in sync with their content."""
-        viewport_widget = getattr(self, "mediaControlsViewportWidget", None)
+        """Keep the centered media controls geometry in sync with their content."""
         center_widget = getattr(self, "mediaControlsCenterWidget", None)
-        if viewport_widget is None or center_widget is None:
+        if center_widget is None:
             return
 
         main_layout = getattr(self, "mediaControlsMainLayout", None)
@@ -2002,10 +2036,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 separator_margin, 0, separator_margin, 0
             )
 
-        center_width = max(
-            center_widget.sizeHint().width(), center_widget.minimumSizeHint().width()
-        )
-        viewport_widget.setMinimumWidth(center_width)
+        center_widget.updateGeometry()
 
     def _configure_faces_panel_button_column(self):
         """Keep the left-side face buttons matched to the visible target-faces box height."""
