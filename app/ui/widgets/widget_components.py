@@ -385,10 +385,10 @@ class TargetMediaCardButton(CardButton):
                 name="vfr-check",
             ).start()
             main_window.video_processor.media_rotation = rotation_angle
-            media_capture = cv2.VideoCapture(self.media_path)
-            # Explicitly enable OpenCV's auto-rotation to let it handle metadata natively
-            if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-                media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+            # NVDEC when enabled (OpenCV fallback keeps auto-rotation on).
+            media_capture = misc_helpers.open_video_capture(
+                self.media_path, main_window
+            )
             if not media_capture.isOpened():
                 print(f"[ERROR] Error opening video {self.media_path}")
                 from app.ui.widgets.actions import list_view_actions

@@ -1250,6 +1250,61 @@ def _get_capture_lock(capture_obj: cv2.VideoCapture) -> threading.Lock:
         return _capture_locks[obj_id]
 
 
+def hardware_video_decode_preferences(main_window: Any) -> Tuple[bool, Optional[int]]:
+    """(prefer_gpu, gpu_id) for NVDEC decoding from the Settings toggle and compute GPU."""
+    control = getattr(main_window, "control", None) or {}
+    prefer_gpu = bool(control.get("PyNvVideoCodecDecodeToggle", True))
+    gpu_id: Optional[int] = None
+    models_processor = getattr(main_window, "models_processor", None)
+    getter = getattr(models_processor, "get_compute_cuda_device_id", None)
+    if callable(getter):
+        try:
+            gpu_id = int(getter())
+        except Exception:
+            gpu_id = None
+    return prefer_gpu, gpu_id
+
+
+def open_video_capture(
+    media_path: str,
+    main_window: Any = None,
+    *,
+    prefer_gpu: Optional[bool] = None,
+    gpu_id: Optional[int] = None,
+) -> Any:
+    """Open a video file with NVDEC (PyNvVideoCodec) when enabled, else OpenCV.
+
+    The OpenCV fallback has ``CAP_PROP_ORIENTATION_AUTO`` enabled, like the
+    callers did before; ``NvVideoCapture`` applies the container rotation itself.
+    """
+    if main_window is not None:
+        mw_prefer, mw_gpu = hardware_video_decode_preferences(main_window)
+        if prefer_gpu is None:
+            prefer_gpu = mw_prefer
+        if gpu_id is None:
+            gpu_id = mw_gpu
+    from app.processors.video_utils.nv_video_codec import (
+        open_video_capture as _open_nv_or_cv,
+    )
+
+    capture = _open_nv_or_cv(str(media_path), prefer_gpu=bool(prefer_gpu), gpu_id=gpu_id)
+    if main_window is not None:
+        if is_gpu_backed_capture(capture):
+            print(
+                f"[INFO] Video decoding: NVDEC on GPU {getattr(capture, 'gpu_id', '?')} "
+                f"({getattr(capture, 'codec_name', '?')}) for {os.path.basename(str(media_path))}"
+            )
+        else:
+            print(
+                f"[INFO] Video decoding: OpenCV (CPU) for {os.path.basename(str(media_path))}"
+            )
+    return capture
+
+
+def is_gpu_backed_capture(capture_obj: Any) -> bool:
+    return bool(getattr(capture_obj, "is_gpu_backed", False))
+
+
 def capture_get_prop(capture_obj: cv2.VideoCapture, prop_id: int) -> float:
     """
     Thread-safe ``VideoCapture.get`` for captures shared across threads.
@@ -1293,12 +1348,28 @@ def read_frame(
     _cap_ms = _rot_ms = _rsz_ms = 0.0
 
     capture_lock = _get_capture_lock(capture_obj)
+    gpu_frame_done = False
 
     if _read_detail:
         _t_cap0 = time.perf_counter()
     with capture_lock:
         if isinstance(capture_obj, ScreenCaptureSource):
             ret, frame = capture_obj.read()
+        elif is_gpu_backed_capture(capture_obj):
+            # NVDEC: frame-accurate seeks are cheap, so keypoint (msec) seeks are
+            # unnecessary; rotate/resize happen in VRAM before one BGR download.
+            if seek_to_frame_first is not None:
+                capture_obj.set(cv2.CAP_PROP_POS_FRAMES, int(seek_to_frame_first))
+            ret, tensor_chw = capture_obj.read_gpu(
+                rotation=media_rotation, target_height=preview_target_height
+            )
+            frame = None
+            if ret and tensor_chw is not None:
+                frame = (
+                    tensor_chw[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
+                )
+                gpu_frame_done = True
+            del tensor_chw
         else:
             if seek_to_frame_first is not None:
                 fn = int(seek_to_frame_first)
@@ -1322,6 +1393,8 @@ def read_frame(
     # OpenCV can return ret=True but None at end-of-stream
     if not ret or frame is None:
         return False, None
+    if gpu_frame_done:
+        return True, frame
 
     # 1. Apply rotation (if necessary)
     if media_rotation != 0:

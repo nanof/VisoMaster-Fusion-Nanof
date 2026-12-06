@@ -706,6 +706,20 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         },
     },
     "Video Playback Settings": {
+        "PyNvVideoCodecDecodeToggle": {
+            "level": 1,
+            "label": "Hardware GPU Video Decoding",
+            "default": True,
+            "help": (
+                "Decode videos on the GPU with NVIDIA NVDEC (optional PyNvVideoCodec package). "
+                "Much faster decoding and seeking, especially for AV1 and 4K/8K files, "
+                "and BT.709 colour conversion. Falls back to OpenCV CPU decoding automatically "
+                "when PyNvVideoCodec is not installed or the GPU/format is unsupported. "
+                "Turn off to force OpenCV."
+            ),
+            "exec_function": control_actions.handle_pynv_decode_toggle,
+            "exec_function_args": [],
+        },
         "VideoPlaybackCustomFpsToggle": {
             "level": 1,
             "label": "Set Custom Video Playback FPS",

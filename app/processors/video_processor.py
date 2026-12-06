@@ -6081,10 +6081,10 @@ class VideoProcessor(QObject):
                     misc_helpers.release_capture(self.media_capture)
                     self.media_capture = None
 
-                self.media_capture = cv2.VideoCapture(self.media_path)
-                # Explicitly enable OpenCV's auto-rotation to let it handle metadata natively
-                if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-                    self.media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                # NVDEC when enabled (OpenCV fallback keeps auto-rotation on).
+                self.media_capture = misc_helpers.open_video_capture(
+                    self.media_path, self.main_window
+                )
                 if self.media_capture and self.media_capture.isOpened():
                     # PERFORM TEST READ: essential on Windows to detect silent handle failures
                     ret, _ = misc_helpers.read_frame(
@@ -6141,7 +6141,10 @@ class VideoProcessor(QObject):
             tag = misc_helpers.cv_fourcc_to_tag(fourcc)
         except Exception:
             return
-        self.is_av1_codec = misc_helpers.is_av1_fourcc_tag(tag)
+        # NVDEC seeks AV1 fast and frame-accurately: no need for the AV1 heuristics.
+        self.is_av1_codec = misc_helpers.is_av1_fourcc_tag(
+            tag
+        ) and not misc_helpers.is_gpu_backed_capture(self.media_capture)
 
     def reset_av1_scrub_pipeline(self) -> None:
         """Invalidate in-flight AV1 scrub decodes (new clip or capture replaced)."""
@@ -7471,7 +7474,7 @@ class VideoProcessor(QObject):
             else self._get_target_input_height()
         )
 
-        capture = cv2.VideoCapture(self.media_path)
+        capture = misc_helpers.open_video_capture(self.media_path, self.main_window)
         if not capture or not capture.isOpened():
             raise RuntimeError("Could not open the selected video for scanning.")
         base_control = cast(

@@ -435,11 +435,22 @@ class ThumbnailExtractionWorker(QtCore.QThread):
     # Sends (frame_number, QImage) back to the main thread
     thumbnail_ready = QtCore.Signal(int, QtGui.QImage)
 
-    def __init__(self, media_path, frame_intervals, target_height, parent=None):
+    def __init__(
+        self,
+        media_path,
+        frame_intervals,
+        target_height,
+        parent=None,
+        *,
+        prefer_gpu=False,
+        gpu_id=None,
+    ):
         super().__init__(parent)
         self.media_path = media_path
         self.frame_intervals = frame_intervals
         self.target_height = target_height
+        self.prefer_gpu = bool(prefer_gpu)
+        self.gpu_id = gpu_id
         self._is_cancelled = False
 
     def cancel(self):
@@ -450,10 +461,9 @@ class ThumbnailExtractionWorker(QtCore.QThread):
             return
 
         rotation_angle = get_video_rotation(self.media_path)
-        cap = cv2.VideoCapture(self.media_path)
-
-        if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+        cap = misc_helpers.open_video_capture(
+            self.media_path, prefer_gpu=self.prefer_gpu, gpu_id=self.gpu_id
+        )
 
         if not cap.isOpened():
             return
@@ -613,8 +623,16 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
                 self.worker.cancel()
                 self.worker.wait()
 
+            prefer_gpu, gpu_id = misc_helpers.hardware_video_decode_preferences(
+                self.main_window
+            )
             self.worker = ThumbnailExtractionWorker(
-                vp.media_path, missing_visible, self.height(), self
+                vp.media_path,
+                missing_visible,
+                self.height(),
+                self,
+                prefer_gpu=prefer_gpu,
+                gpu_id=gpu_id,
             )
             self.worker.thumbnail_ready.connect(self.on_thumbnail_ready)
             self.worker.start()

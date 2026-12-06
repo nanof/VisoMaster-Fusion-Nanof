@@ -407,6 +407,49 @@ def change_theme(main_window: "MainWindow", new_theme):
     main_window.update()
 
 
+def handle_pynv_decode_toggle(main_window: "MainWindow", enabled: bool) -> None:
+    """Switch the open video between NVDEC (PyNvVideoCodec) and OpenCV decoding."""
+    prefer_gpu = bool(enabled)
+    # update_control() runs exec_function before storing the value.
+    main_window.control["PyNvVideoCodecDecodeToggle"] = prefer_gpu
+    vp = getattr(main_window, "video_processor", None)
+    if (
+        vp is None
+        or getattr(vp, "file_type", None) != "video"
+        or not getattr(vp, "media_path", None)
+    ):
+        return
+
+    if getattr(vp, "processing", False) or getattr(vp, "is_processing_segments", False):
+        backend = "NVDEC (GPU)" if prefer_gpu else "OpenCV (CPU)"
+        print(
+            f"[INFO] Video decoding backend set to {backend}; "
+            "it applies after playback/recording stops."
+        )
+        return
+
+    cap = getattr(vp, "media_capture", None)
+    if cap is not None and hasattr(cap, "isOpened") and cap.isOpened():
+        if misc_helpers.is_gpu_backed_capture(cap) == prefer_gpu:
+            return
+        if prefer_gpu:
+            from app.processors.video_utils.nv_video_codec import is_pynv_available
+
+            if not is_pynv_available():
+                return
+
+    target_frame = max(0, int(main_window.videoSeekSlider.value()))
+    if vp._reopen_video_capture(target_frame):
+        vp._clear_single_frame_preview_caches()
+        vp.refresh_video_codec_flags()
+        backend = (
+            "NVDEC (GPU)"
+            if misc_helpers.is_gpu_backed_capture(vp.media_capture)
+            else "OpenCV (CPU)"
+        )
+        print(f"[INFO] Video decoding switched to {backend}.")
+
+
 def set_video_playback_fps(main_window: "MainWindow", set_video_fps=False):
     # print("Called set_video_playback_fps()")
     if set_video_fps and main_window.video_processor.media_capture:
