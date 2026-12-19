@@ -1151,7 +1151,7 @@ class FaceMasks:
         upper_lip_swap = (labels_swap == 12).float()
         shield = self._dilate_binary(upper_lip_swap, 3, mode="pool")
         raw_tongue = tongue_base * (1.0 - shield)
-        raw_tongue = self._dilate_binary(raw_tongue, -2, mode="pool")
+        raw_tongue = self._dilate_binary(raw_tongue, 2, mode="pool")  # fill gaps
 
         tongue_np = (raw_tongue.detach().cpu().numpy() * 255).astype(np.uint8)
         contours, _ = cv2.findContours(
@@ -1448,8 +1448,9 @@ class FaceMasks:
 
                 elif d < 0:
                     d_abs = abs(d)
-                    m_s = self._dilate_binary(m_s, -d_abs, mode)
-                    m_o = self._dilate_binary(m_o, -d_abs, mode)
+                    # Grow the area that is subtracted from the texture mask.
+                    m_s = self._dilate_binary(m_s, d_abs, mode)
+                    m_o = self._dilate_binary(m_o, d_abs, mode)
                     if parameters.get("FaceParserBlendTextureSlider", 0):
                         bl = parameters["FaceParserBlendTextureSlider"] / 100.0
                         m_s = (m_s + bl).clamp(0, 1)
@@ -1505,6 +1506,10 @@ class FaceMasks:
             raise ValueError(f"_dilate_binary: unsupported shape {m.shape}")
 
         rr = abs(int(r))
+        # Eroding a mask is dilating its complement.
+        erode = r < 0
+        if erode:
+            m_in = 1.0 - m_in
 
         if mode == "pool":
             out = F.max_pool2d(m_in, kernel_size=2 * rr + 1, stride=1, padding=rr)
@@ -1518,6 +1523,9 @@ class FaceMasks:
             kernel = self._get_circle_kernel(rr, m_in.device)
             hits = F.conv2d(m_in, kernel, padding=rr)
             out = (hits > 0).float()
+
+        if erode:
+            out = 1.0 - out
 
         return out.squeeze(0).squeeze(0) if squeeze_back else out
 
@@ -2071,7 +2079,17 @@ class FaceMasks:
                     outpred2, [k_size2, k_size2], [sigma2, sigma2]
                 )
 
-            outpred[mouth > 0.01] = outpred2[mouth > 0.01]
+            # ``mouth`` is a plain 0 when no mouth parser mask is available.
+            if isinstance(mouth, torch.Tensor):
+                # Feather the transition: a hard boolean swap leaves a visible seam.
+                mouth_alpha = (mouth > 0.01).to(outpred)
+                if blur_amount2 > 0:
+                    mouth_alpha = v2.functional.gaussian_blur(
+                        mouth_alpha.reshape(1, 1, *mouth_alpha.shape[-2:]),
+                        [k_size2, k_size2],
+                        [sigma2, sigma2],
+                    ).reshape(mouth_alpha.shape)
+                outpred = torch.lerp(outpred, outpred2, mouth_alpha.clamp(0.0, 1.0))
 
         outpred = torch.reshape(outpred, (1, 256, 256))
 
@@ -2341,11 +2359,15 @@ class FaceMasks:
         xmin = max(0, mouth_center[0] - radius_x)
         xmax = min(img_orig.size(2), mouth_center[0] + radius_x)
 
+        if ymax <= ymin or xmax <= xmin:
+            return img_swap
+
         mouth_region_orig = img_orig[:, ymin:ymax, xmin:xmax]
         mouth_mask = self.soft_oval_mask(
             ymax - ymin,
             xmax - xmin,
-            (radius_x, radius_y),
+            # Relative to the clipped region, so the oval stays on the mouth.
+            (mouth_center[0] - xmin, mouth_center[1] - ymin),
             radius_x,
             radius_y,
             feather_radius,
@@ -2411,11 +2433,14 @@ class FaceMasks:
             xmin = max(0, eye_center[0] - radius_x)
             xmax = min(img_orig.size(2), eye_center[0] + radius_x)
 
+            if ymax <= ymin or xmax <= xmin:
+                return
+
             eye_region_orig = img_orig[:, ymin:ymax, xmin:xmax]
             eye_mask = self.soft_oval_mask(
                 ymax - ymin,
                 xmax - xmin,
-                (radius_x, radius_y),
+                (eye_center[0] - xmin, eye_center[1] - ymin),
                 radius_x,
                 radius_y,
                 feather_radius,

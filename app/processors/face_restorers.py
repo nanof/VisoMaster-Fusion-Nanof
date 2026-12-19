@@ -903,6 +903,7 @@ class FaceRestorers:
         dmd_landmarks_68_crop: Optional[np.ndarray] = None,
         osdface_timestep: int = 399,
         osdface_latent_strength: float = 1.0,
+        blend_dst: Optional[np.ndarray] = None,
     ):
         model_name_to_load = self.model_map.get(restorer_type)
         if not model_name_to_load:
@@ -920,9 +921,13 @@ class FaceRestorers:
         # If using a separate detection mode
         if restorer_det_type in ["Blend", "Reference"]:
             if restorer_det_type == "Blend":
-                # Set up Transformation
-                dst = self.models_processor.arcface_dst * 4.0
-                dst[:, 0] += 32.0
+                # Landmarks of the swap crop: the template the swapper was aligned
+                # to when known, else the plain arcface128 one.
+                if blend_dst is not None and np.shape(blend_dst) == (5, 2):
+                    dst = np.asarray(blend_dst, dtype=np.float32)
+                else:
+                    dst = self.models_processor.arcface_dst * 4.0
+                    dst[:, 0] += 32.0
 
             elif restorer_det_type == "Reference":
                 # Instead of re-detecting landmarks, use the target_kps passed to the function.

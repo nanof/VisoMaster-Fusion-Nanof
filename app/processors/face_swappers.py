@@ -253,12 +253,20 @@ class FaceSwappers:
             )
             return None, None
 
-        if arcface_model == "CSCSArcFace":
-            embedding, cropped_image = self.recognize_cscs(img, kps)
-        else:
-            embedding, cropped_image = self.recognize(
-                arcface_model, img, kps, similarity_type=similarity_type
-            )
+        if np.shape(kps) != (5, 2) or not np.isfinite(kps).all():
+            print("[WARN] Skipping recognition of a face with invalid landmarks.")
+            return None, None
+        try:
+            if arcface_model == "CSCSArcFace":
+                embedding, cropped_image = self.recognize_cscs(img, kps)
+            else:
+                embedding, cropped_image = self.recognize(
+                    arcface_model, img, kps, similarity_type=similarity_type
+                )
+        except faceutil.FaceAlignmentError as error:
+            # Skip only this face; callers treat a None embedding as "no match".
+            print(f"[WARN] Skipping recognition of one face: {error}")
+            return None, None
 
         return embedding, cropped_image
 
@@ -320,6 +328,8 @@ class FaceSwappers:
             return None
         if self.models_processor.provider_name == "Custom":
             return None
+        if any(np.shape(k) != (5, 2) or not np.isfinite(k).all() for k in kps_list):
+            return None  # the per-face path skips only the invalid ones
 
         with self.models_processor.model_lock:
             if (

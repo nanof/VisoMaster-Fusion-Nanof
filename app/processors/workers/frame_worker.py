@@ -212,6 +212,17 @@ class FrameWorker(threading.Thread):
     BLENDSWAP_MODELS = frozenset({"BlendSwap-256"})
     UNIFACE_MODELS = frozenset({"UniFace-256"})
     REHIFACE_MODELS = frozenset({"ReHiFace-S"})
+    # Aligned to the centred 0.8877x "inswapper128" crop; the remaining ArcFace
+    # swappers use the canonical arcface128 one.
+    INSWAPPER_TEMPLATE_MODELS = frozenset(
+        {
+            "Inswapper128",
+            "InStyleSwapper256 Version A",
+            "InStyleSwapper256 Version B",
+            "InStyleSwapper256 Version C",
+            "DeepFaceLive (DFM)",
+        }
+    )
     # Pixel-space dual-swap: models that share Inswapper128ArcFace (w600k).
     _SECONDARY_SWAPPER_ARCFACE_MODELS = frozenset(
         {
@@ -3621,6 +3632,7 @@ class FrameWorker(threading.Thread):
         _rt1: str,
         swapper_autores_track_id: int,
         param_bucket_id: int | None,
+        blend_dst: np.ndarray | None = None,
     ) -> torch.Tensor:
         """PERF-009: run primary Face Restorer every N frames; reuse improvement delta in between."""
         det_type = parameters["FaceRestorerDetTypeSelection"]
@@ -3638,6 +3650,7 @@ class FrameWorker(threading.Thread):
                 kps_ref,
                 slot_id=1,
                 dmd_landmarks_68_crop=dmd_lm68_crop,
+                blend_dst=blend_dst,
             )
 
         if not parameters.get("FaceRestorerSubsampleEnableToggle", False):
@@ -5874,43 +5887,13 @@ class FrameWorker(threading.Thread):
         Raises:
             ValueError: If the transform estimation fails (degenerate face geometry).
         """
-        # ReHiFace-S (FaceFusion hififace): mtcnn_512 landmark template at 512 px
         if swapper_model in self.REHIFACE_MODELS:
-            dst = faceutil.get_mtcnn_512_template(512)
-            dst = np.squeeze(dst)
-            if hasattr(trans.SimilarityTransform, "from_estimate"):
-                tform = trans.SimilarityTransform.from_estimate(kps_5, dst)
-                if np.any(np.isnan(tform.params)) or np.any(np.isinf(tform.params)):
-                    raise ValueError(
-                        "Similarity transform estimation produced NaN/Inf (degenerate face geometry)"
-                    )
-            else:
-                tform = trans.SimilarityTransform()
-                if not tform.estimate(kps_5, dst):
-                    raise ValueError(
-                        "Similarity transform estimation failed for ReHiFace-S face"
-                    )
+            # ReHiFace-S (FaceFusion hififace): mtcnn_512 landmark template at 512 px
+            dst = np.squeeze(faceutil.get_mtcnn_512_template(512))
         elif swapper_model in ("CSCS", "BlendSwap-256", "UniFace-256"):
             # FFHQ 512 template (FaceFusion ``ffhq_512``) for CSCS / BlendSwap / UniFace target crop.
-            if hasattr(trans.SimilarityTransform, "from_estimate"):
-                tform = trans.SimilarityTransform.from_estimate(
-                    kps_5, self.models_processor.FFHQ_kps
-                )
-                if np.any(np.isnan(tform.params)) or np.any(np.isinf(tform.params)):
-                    raise ValueError(
-                        "Similarity transform estimation produced NaN/Inf (degenerate face geometry)"
-                    )
-            else:
-                tform = trans.SimilarityTransform()
-                # FW-ROBUST-11: check return value
-                if not tform.estimate(kps_5, self.models_processor.FFHQ_kps):
-                    raise ValueError(
-                        "Similarity transform estimation failed for FFHQ-aligned swapper face"
-                    )
-        # FW-QUAL-10: use GHOSTFACE_MODELS frozenset instead of chained != comparisons
-        # HyperSwap-v* / Inswapper / SimSwap / … use arcface128 (not Ghost arcfacemap).
+            dst = self.models_processor.FFHQ_kps
         elif swapper_model in self.GHOSTFACE_MODELS or swapper_model == "AlphaFace":
-            tform = trans.SimilarityTransform()
             dst = faceutil.get_arcface_template(image_size=512, mode="arcfacemap")
             if swapper_model == "AlphaFace":
                 # AlphaFace only matches the five yaw templates. The two trailing
@@ -5920,29 +5903,49 @@ class FrameWorker(threading.Thread):
                 dst = dst * (112.0 / 128.0)
                 dst[:, :, 0] += (512.0 / 128.0) * 8.0
 
-            M, _ = faceutil.estimate_norm_arcface_template(kps_5, src=dst)
-            if M is None or np.any(np.isnan(M)) or np.any(np.isinf(M)):
-                raise ValueError(
-                    f"{swapper_model} transform estimation failed "
-                    "(degenerate face geometry)"
-                )
+            M, pose_index = faceutil.estimate_norm_arcface_template(kps_5, src=dst)
+            tform = trans.SimilarityTransform()
             tform.params[0:2] = M
+            return self._tag_swapper_template(tform, dst[pose_index])
         else:
-            dst = faceutil.get_arcface_template(image_size=512, mode="arcface128")
-            dst = np.squeeze(dst)
-            # Use instance initialization + .estimate() for older skimage versions
-            if hasattr(trans.SimilarityTransform, "from_estimate"):
-                tform = trans.SimilarityTransform.from_estimate(kps_5, dst)
-                if np.any(np.isnan(tform.params)) or np.any(np.isinf(tform.params)):
-                    raise ValueError(
-                        "Similarity transform estimation produced NaN/Inf (degenerate face geometry)"
-                    )
-            else:
-                tform = trans.SimilarityTransform()
-                # FW-ROBUST-11: check return value of tform.estimate()
-                if not tform.estimate(kps_5, dst):
-                    raise ValueError("Similarity transform estimation failed for face")
+            mode = (
+                "inswapper128"
+                if swapper_model in self.INSWAPPER_TEMPLATE_MODELS
+                else "arcface128"
+            )
+            dst = np.squeeze(faceutil.get_arcface_template(image_size=512, mode=mode))
+
+        tform = faceutil.estimate_face_similarity(kps_5, dst)
+        if tform is None:
+            raise faceutil.FaceAlignmentError(
+                f"{swapper_model} transform estimation failed (degenerate face geometry)"
+            )
+        return self._tag_swapper_template(tform, dst)
+
+    @staticmethod
+    def _tag_swapper_template(tform, template: np.ndarray):
+        """Remember the crop-space landmarks for the restorer's "Blend" alignment."""
+        tform._swapper_template_dst = np.array(template, dtype=np.float32)
         return tform
+
+    @staticmethod
+    def _restorer_blend_template(
+        tform, swapper_model: str, parameters: dict
+    ) -> np.ndarray:
+        """Landmarks of the swapped 512 crop, including the Face Scale adjustment.
+
+        AlphaFace applies Face Scale when pasting back, so its crop is unscaled.
+        """
+        dst = tform._swapper_template_dst
+        if swapper_model == "AlphaFace" or not parameters.get(
+            "FaceAdjEnableToggle", False
+        ):
+            return dst
+        try:
+            scale = 1.0 + float(parameters.get("FaceScaleAmountSlider", 0)) / 100.0
+        except (TypeError, ValueError):
+            return dst
+        return (dst - 256.0) * scale + 256.0
 
     def get_transformed_and_scaled_faces(
         self, tform, img, interp_mode: str = "bilinear", only_256: bool = False
@@ -9306,6 +9309,7 @@ class FrameWorker(threading.Thread):
         M_ref = cast(np.ndarray, tform.params)[0:2]
         ones_column_ref = np.ones((kps_5.shape[0], 1), dtype=np.float32)
         kps_ref = np.hstack([kps_5, ones_column_ref]) @ M_ref.T
+        blend_dst = self._restorer_blend_template(tform, swapper_model, parameters)
 
         swap = torch.clamp(swap, 0.0, 255.0)
         # Custom batched Inswapper uses empty_like(batch_input); if the affine path
@@ -9938,6 +9942,7 @@ class FrameWorker(threading.Thread):
                         kps_ref,
                         slot_id=2,
                         dmd_landmarks_68_crop=dmd_lm68_crop,
+                        blend_dst=blend_dst,
                     )
                 swap = self._apply_restorer_with_auto(
                     swap,
@@ -10462,6 +10467,7 @@ class FrameWorker(threading.Thread):
                         kps_ref,
                         slot_id=2,
                         dmd_landmarks_68_crop=dmd_lm68_crop,
+                        blend_dst=blend_dst,
                     )
                 swap = self._apply_restorer_with_auto(
                     swap,
@@ -10967,6 +10973,7 @@ class FrameWorker(threading.Thread):
                     _rt1,
                     swapper_autores_track_id,
                     face_restorer_param_bucket_id,
+                    blend_dst=blend_dst,
                 )
                 self._store_primary_restorer_infer_cache(
                     swap_restorecalc,

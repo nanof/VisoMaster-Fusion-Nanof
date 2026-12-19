@@ -430,16 +430,7 @@ def get_matrix(lmk, templates):
 def align_crop(
     img, lmk, image_size, mode="arcfacemap", interpolation=v2.InterpolationMode.NEAREST
 ):
-    if mode != "arcfacemap":
-        if mode == "arcface112":
-            templates = float(image_size) / 112.0 * arcface_src
-        else:
-            factor = float(image_size) / 128.0
-            # F-05: copy before modifying to avoid mutating the module-level template
-            templates = arcface_src.copy() * factor
-            templates[:, 0] += factor * 8.0
-    else:
-        templates = float(image_size) / 112.0 * src_map[112]
+    templates = get_arcface_template(image_size=image_size, mode=mode)
 
     matrix = get_matrix(lmk, templates)
     #'''
@@ -485,33 +476,72 @@ def get_mtcnn_512_template(image_size: int) -> np.ndarray:
 
 
 def get_arcface_template(image_size=112, mode="arcface112"):
+    """Canonical 5-point template(s) for a square crop, shaped ``(N, 5, 2)``."""
     if mode == "arcface112":
         template = float(image_size) / 112.0 * arcface_src
     elif mode == "arcface128":
         factor = float(image_size) / 128.0
         template = arcface_src * factor
-        template[:, 0] += factor * 8.0
+        # arcface_src is (1, 5, 2): shift the x coordinate of every point, not
+        # both coordinates of the first one (left eye).
+        template[:, :, 0] += factor * 8.0
+    elif mode == "inswapper128":
+        # Centred crop at 0.8877x of arcface128 (vertical centre 73.5/128): the
+        # framing Inswapper/InStyle/DFM have always used here, without the
+        # off-centre skew the old arcface128 indexing bug added. Keeps the chin
+        # inside the default border mask.
+        factor = float(image_size) / 128.0
+        mean = arcface_src.mean(axis=1, keepdims=True)
+        center = np.array([[[64.0, 73.5]]], dtype=np.float32)
+        template = ((arcface_src - mean) * np.float32(0.8877) + center) * factor
     else:
         template = float(image_size) / 112.0 * src_map[112]
 
     return template
 
 
+class FaceAlignmentError(ValueError):
+    """The detected landmarks could not be aligned to a face template."""
+
+
+def estimate_face_similarity(lmk, template):
+    """Similarity transform ``lmk`` -> ``template``, or ``None`` if degenerate."""
+    lmk = np.asarray(lmk)
+    if lmk.shape != (5, 2) or not np.isfinite(lmk).all():
+        return None
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            if hasattr(trans.SimilarityTransform, "from_estimate"):
+                tform = trans.SimilarityTransform.from_estimate(lmk, template)
+                # Newer scikit-image returns a falsy FailedEstimation.
+                if not tform:
+                    return None
+            else:
+                tform = trans.SimilarityTransform()
+                if not tform.estimate(lmk, template):
+                    return None
+    except (FloatingPointError, np.linalg.LinAlgError):
+        return None
+    matrix = tform.params[0:2, :]
+    if not np.isfinite(matrix).all() or not np.any(matrix[0, :2]):
+        return None
+    return tform
+
+
 # lmk is prediction; src is template
 def estimate_norm_arcface_template(lmk, src=arcface_src):
-    assert lmk.shape == (5, 2)
+    """Best matching template. Raises ``FaceAlignmentError`` on degenerate landmarks."""
+    if np.shape(lmk) != (5, 2) or not np.isfinite(lmk).all():
+        raise FaceAlignmentError("Expected five finite face landmarks")
     lmk_tran = np.insert(lmk, 2, values=np.ones(5), axis=1)
-    min_M = []
-    min_index = []
+    min_M = None
+    min_index = 0
     min_error = float("inf")
 
     for i in np.arange(src.shape[0]):
-        # Use instance-based estimate for compatibility
-        if hasattr(trans.SimilarityTransform, "from_estimate"):
-            tform = trans.SimilarityTransform.from_estimate(lmk, src[i])
-        else:
-            tform = trans.SimilarityTransform()
-            tform.estimate(lmk, src[i])
+        tform = estimate_face_similarity(lmk, src[i])
+        if tform is None:
+            continue
         M = tform.params[0:2, :]
 
         # results is (2, 5), we need it to be (5, 2) to match src[i]
@@ -523,49 +553,16 @@ def estimate_norm_arcface_template(lmk, src=arcface_src):
             min_error = error
             min_M = M
             min_index = i
-    # print(src[min_index])
+    if min_M is None:
+        raise FaceAlignmentError("Could not estimate a similarity transform")
     return min_M, min_index
 
 
 # lmk is prediction; src is template
 def estimate_norm(lmk, image_size=112, mode="arcface112"):
-    assert lmk.shape == (5, 2)
-    lmk_tran = np.insert(lmk, 2, values=np.ones(5), axis=1)
-    min_M = []
-    min_index = []
-    min_error = float("inf")
-
-    if mode != "arcfacemap":
-        if mode == "arcface112":
-            src = float(image_size) / 112.0 * arcface_src
-        else:
-            factor = float(image_size) / 128.0
-            # F-05: copy before modifying to avoid mutating the module-level template
-            src = arcface_src.copy() * factor
-            src[:, 0] += factor * 8.0
-    else:
-        src = float(image_size) / 112.0 * src_map[112]
-
-    for i in np.arange(src.shape[0]):
-        # Use instance-based estimate for compatibility
-        if hasattr(trans.SimilarityTransform, "from_estimate"):
-            tform = trans.SimilarityTransform.from_estimate(lmk, src[i])
-        else:
-            tform = trans.SimilarityTransform()
-            tform.estimate(lmk, src[i])
-        M = tform.params[0:2, :]
-
-        # results is (2, 5), we need it to be (5, 2) to match src[i]
-        results = np.dot(M, lmk_tran.T)
-        results = results.T
-
-        error = np.sum(np.sqrt(np.sum((results - src[i]) ** 2, axis=1)))
-        if error < min_error:
-            min_error = error
-            min_M = M
-            min_index = i
-    # print(src[min_index])
-    return min_M, min_index
+    return estimate_norm_arcface_template(
+        lmk, src=get_arcface_template(image_size=image_size, mode=mode)
+    )
 
 
 def warp_face_by_bounding_box(img, bboxes, image_size=112):
@@ -1049,20 +1046,11 @@ def detect_img_color(img):
 
 
 def get_face_orientation(face_size, lmk):
-    assert lmk.shape == (5, 2)
-    src = np.squeeze(arcface_src, axis=0)
-    src = float(face_size) / 112.0 * src
-
-    # Use instance-based estimate for compatibility
-    if hasattr(trans.SimilarityTransform, "from_estimate"):
-        tform = trans.SimilarityTransform.from_estimate(lmk, src)
-    else:
-        tform = trans.SimilarityTransform()
-        tform.estimate(lmk, src)
-
-    angle_deg_to_front = np.rad2deg(tform.rotation)
-
-    return angle_deg_to_front
+    """Roll angle in degrees, or ``None`` when the landmarks are degenerate."""
+    if not np.isfinite(face_size) or face_size <= 0:
+        return None
+    tform = estimate_face_similarity(lmk, float(face_size) / 112.0 * arcface_src[0])
+    return None if tform is None else np.rad2deg(tform.rotation)
 
 
 def rgb_to_yuv(image, normalize=False):

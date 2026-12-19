@@ -161,9 +161,12 @@ class FaceLandmarkDetectors:
             self._ensure_landmark_5_anchors()
 
         # Call the specific detection function with kwargs
-        kpss_5, kpss, scores = detection_function(
-            img, bbox=bbox, det_kpss=det_kpss, from_points=from_points, **kwargs
-        )
+        try:
+            kpss_5, kpss, scores = detection_function(
+                img, bbox=bbox, det_kpss=det_kpss, from_points=from_points, **kwargs
+            )
+        except faceutil.FaceAlignmentError:
+            return [], [], []
 
         # --- Filtering Logic ---
         # We check if detection produced a result.
@@ -390,7 +393,8 @@ class FaceLandmarkDetectors:
             dtype=torch.float32,
             device=self.models_processor.device,
         ).view(3, 1, 1)
-        image = torch.sub(image.float(), mean).unsqueeze(0)
+        # res50 expects BGR: the mean above is in BGR order.
+        image = torch.sub(image[[2, 1, 0], :, :].float(), mean).unsqueeze(0)
 
         # Prepare scaling factor for post-processing.
         height, width = 512, 512

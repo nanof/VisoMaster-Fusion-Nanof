@@ -3768,6 +3768,7 @@ class ModelsProcessor(QtCore.QObject):
         dmd_landmarks_68_crop: Optional[np.ndarray] = None,
         osdface_timestep: int = 399,
         osdface_latent_strength: float = 1.0,
+        blend_dst: Optional[np.ndarray] = None,
     ):
         return self.face_restorers.apply_facerestorer(
             swapped_face_upscaled,
@@ -3781,6 +3782,7 @@ class ModelsProcessor(QtCore.QObject):
             dmd_landmarks_68_crop=dmd_landmarks_68_crop,
             osdface_timestep=osdface_timestep,
             osdface_latent_strength=osdface_latent_strength,
+            blend_dst=blend_dst,
         )
 
     def try_apply_facerestorer_batched_original_stack(
