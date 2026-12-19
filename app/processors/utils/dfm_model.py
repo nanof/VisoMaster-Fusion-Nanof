@@ -264,14 +264,16 @@ class DFMModel:
         if rct:
             # convert img back to original dtype
             img = self.to_dtype(img, dtype)
-            # apply rct
-            out_celeb = self.rct(out_celeb, img, out_celeb_mask, out_celeb_mask, 0.3)
-            # NHWC to HWC
+            # The model works in BGR; LAB conversion in rct() expects RGB.
+            out_celeb = self.rct(
+                out_celeb[..., [2, 1, 0]],
+                img[..., [2, 1, 0]],
+                out_celeb_mask,
+                out_celeb_mask,
+                0.3,
+            )
+            # NHWC to HWC (already RGB)
             out_celeb = torch.squeeze(out_celeb, dim=0)
-            if out_celeb.shape[-1] == 3:  # Check if there are 3 channels
-                out_celeb = out_celeb[
-                    ..., [2, 1, 0]
-                ]  # Safe way to reorder channels from BGR to RGB
         else:
             # NHWC to HWC
             out_celeb = torch.squeeze(out_celeb, dim=0)
@@ -323,51 +325,35 @@ class DFMModel:
             [faceutil.rgb_to_lab(like_for_stat[i], False) for i in range(N)]
         )  # Convert to LAB in (N, 3, H, W)
 
-        # Apply like mask
-        if like_mask is not None:
-            like_mask = self.get_image(
-                self.ch(self.to_ufloat32(like_mask), 1), "NHW"
-            )  # Convert to (N, H, W)
-            like_mask = like_mask.unsqueeze(1).expand(
-                -1, 3, -1, -1
-            )  # Convert to (N, 3, H, W) to match (N, 3, H, W)
-            like_lab = like_lab.clone()
-            like_lab[like_mask < mask_cutoff] = 0  # Zero out regions below cutoff
+        def masked_pixels(lab, pixel_mask):
+            """(3, K) LAB pixels inside the mask, or all of them if it is empty."""
+            if pixel_mask is not None:
+                inside = pixel_mask >= mask_cutoff
+                if int(inside.sum()) >= 2:
+                    return lab[:, inside]
+            return lab.reshape(3, -1)
 
-        # Apply img mask
-        img_for_stat = img_lab.clone()
+        # Masks as (N, H, W)
+        if like_mask is not None:
+            like_mask = self.get_image(self.ch(self.to_ufloat32(like_mask), 1), "NHW")
         if mask is not None:
-            mask = self.get_image(
-                self.ch(self.to_ufloat32(mask), 1), "NHW"
-            )  # Convert to (N, H, W)
-            mask = mask.unsqueeze(1).expand(
-                -1, 3, -1, -1
-            )  # Convert to (N, 3, H, W) to match (N, 3, H, W)
-            img_for_stat = img_for_stat.clone()
-            img_for_stat[mask < mask_cutoff] = 0  # Zero out regions below cutoff
+            mask = self.get_image(self.ch(self.to_ufloat32(mask), 1), "NHW")
 
         # Initialize the output tensor
         img_out = torch.zeros_like(img_lab)
 
         # Process each image in the batch
         for i in range(N):
-            # Compute statistics for LAB channels in (3, H, W)
-            source_l_mean, source_l_std = (
-                img_for_stat[i, 0].mean(),
-                img_for_stat[i, 0].std(),
+            # Statistics over the masked pixels only: zeroing the rest would count
+            # them as black and skew every mean and deviation.
+            source_px = masked_pixels(img_lab[i], None if mask is None else mask[i])
+            like_px = masked_pixels(
+                like_lab[i], None if like_mask is None else like_mask[i]
             )
-            source_a_mean, source_a_std = (
-                img_for_stat[i, 1].mean(),
-                img_for_stat[i, 1].std(),
-            )
-            source_b_mean, source_b_std = (
-                img_for_stat[i, 2].mean(),
-                img_for_stat[i, 2].std(),
-            )
-
-            like_l_mean, like_l_std = like_lab[i, 0].mean(), like_lab[i, 0].std()
-            like_a_mean, like_a_std = like_lab[i, 1].mean(), like_lab[i, 1].std()
-            like_b_mean, like_b_std = like_lab[i, 2].mean(), like_lab[i, 2].std()
+            source_l_mean, source_a_mean, source_b_mean = source_px.mean(dim=1)
+            source_l_std, source_a_std, source_b_std = source_px.std(dim=1)
+            like_l_mean, like_a_mean, like_b_mean = like_px.mean(dim=1)
+            like_l_std, like_a_std, like_b_std = like_px.std(dim=1)
 
             # Perform color transfer adjustments in (3, H, W)
             source_l = img_lab[i, 0]
