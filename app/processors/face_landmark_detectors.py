@@ -759,6 +759,36 @@ class FaceLandmarkDetectors:
             return landmark_5, landmark, landmark_score
         return [], [], []
 
+    def detect_face_landmark_478_aligned(
+        self, rgb_256_nchw: torch.Tensor
+    ) -> np.ndarray | None:
+        """Run FaceLandmark478 on an already aligned [1, 3, 256, 256] RGB crop in 0..1.
+
+        Returns (478, 2) points in 512x512 coordinates, or None without a clear face.
+        """
+        aimg = rgb_256_nchw.to(
+            device=self.models_processor.device, dtype=torch.float32
+        ).contiguous()
+        net_outs = self._run_onnx_binding(
+            "FaceLandmark478",
+            {"input_12": aimg},
+            ["Identity", "Identity_1", "Identity_2"],
+        )
+        if not net_outs or len(net_outs) < 2:
+            return None
+
+        score = float(np.asarray(net_outs[1]).reshape(-1)[0])
+        if not np.isfinite(score) or score < 1.5:
+            return None
+
+        points = np.asarray(net_outs[0], dtype=np.float32).reshape(478, 3)[:, :2] * 2.0
+        if not np.isfinite(points).all():
+            return None
+        # Iris centres: an aligned face cannot have them closer or further than this.
+        if not 50.0 <= float(np.linalg.norm(points[468] - points[473])) <= 300.0:
+            return None
+        return points
+
     def _prepare_upright_square_crop(
         self,
         img: torch.Tensor,

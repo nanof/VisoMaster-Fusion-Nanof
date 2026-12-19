@@ -22,6 +22,7 @@ import numpy as np
 import torch.nn.functional as F
 import cv2
 
+from app.processors import iris_color
 from app.processors.utils import faceutil
 from app.processors.utils import cuda_sync
 
@@ -1254,6 +1255,9 @@ class FrameWorker(threading.Thread):
                 target_face_button,
                 vr_crop_chw=perspective_crop_torch_rgb_uint8,  # already a focused face region
             )
+            _params_for_swap_vr = iris_color.prepare_parameters(
+                _params_for_swap_vr, target_face_button, self
+            )
             _bs112_vr, _uf256_vr = self._swapper_source_images_if_needed(
                 parameters_for_face,
                 swap_button_is_checked_global,
@@ -1287,6 +1291,7 @@ class FrameWorker(threading.Thread):
                     f"[ERROR] Error in swap_core for VR crop {eye_side_for_debug}: {e_swap_core}"
                 )
                 traceback.print_exc()
+                self._recover_from_swap_oom(e_swap_core)
                 swapped_face_512_torch_rgb_uint8 = cast(v2.Resize, self.t512)(
                     perspective_crop_torch_rgb_uint8
                 )
@@ -2403,6 +2408,8 @@ class FrameWorker(threading.Thread):
                 rotation_angles=[0],
                 use_mean_eyes=False,
                 previous_detections=None,
+                # Most tiles are empty: a padded second pass would double the sweep.
+                large_face_pad_fallback=False,
             )
 
             if not isinstance(bboxes_tile, np.ndarray):
@@ -3988,6 +3995,7 @@ class FrameWorker(threading.Thread):
                         )
                 except Exception as e2:
                     print(f"[ERROR] Sequential swap fallback failed: {e2}")
+                    self._recover_from_swap_oom(e2)
             return out
         finally:
             specs.clear()
@@ -5112,6 +5120,9 @@ class FrameWorker(threading.Thread):
                             target_face,
                             face_bbox=best_fface["bbox"],
                         )
+                        _params_for_swap_a = iris_color.prepare_parameters(
+                            _params_for_swap_a, target_face, self
+                        )
                         _bs112_best, _uf256_best = (
                             self._swapper_source_images_if_needed(
                                 params,
@@ -5167,6 +5178,7 @@ class FrameWorker(threading.Thread):
                             print(
                                 f"[ERROR] Standard mode swap_core failed for best face: {e}"
                             )
+                            self._recover_from_swap_oom(e)
                             continue  # Ignore this face but save the frame
 
             else:
@@ -5280,6 +5292,9 @@ class FrameWorker(threading.Thread):
                             _mouth_holder,
                             face_bbox=fface["bbox"],
                         )
+                        _params_swap_rr = iris_color.prepare_parameters(
+                            _params_swap_rr, None, self, input_card=in_btn
+                        )
                         _t_e_rr = fface.get("embedding")
                         if not isinstance(_t_e_rr, np.ndarray) or _t_e_rr.size == 0:
                             _t_e_rr = None
@@ -5344,6 +5359,7 @@ class FrameWorker(threading.Thread):
                                     f"[ERROR] Standard mode swap_core failed "
                                     f"(input rotate): {e}"
                                 )
+                                self._recover_from_swap_oom(e)
                                 continue
                         continue
 
@@ -5463,6 +5479,9 @@ class FrameWorker(threading.Thread):
                             best_target,
                             face_bbox=fface["bbox"],
                         )
+                        _params_for_swap_b = iris_color.prepare_parameters(
+                            _params_for_swap_b, best_target, self
+                        )
                         _bs112_sa, _uf256_sa = self._swapper_source_images_if_needed(
                             params,
                             swap_button_is_checked_global,
@@ -5564,6 +5583,7 @@ class FrameWorker(threading.Thread):
                             print(
                                 f"[ERROR] Standard mode swap_core failed for a face: {e}"
                             )
+                            self._recover_from_swap_oom(e)
                             continue
 
                 if _plane_batch_specs:
@@ -8816,6 +8836,42 @@ class FrameWorker(threading.Thread):
             if result is not None:
                 fface["yawnet_deg"] = result[0]
 
+    def _recover_from_swap_oom(self, exc: Exception) -> None:
+        """Free cached VRAM and warn the user when a swap failed for lack of it.
+
+        The face is left unswapped by the caller. Any other error is ignored here.
+        """
+        err_text = str(exc).lower()
+        if not isinstance(exc, torch.cuda.OutOfMemoryError) and not any(
+            token in err_text
+            for token in (
+                "out of memory",
+                "cudamalloc",
+                "failed to allocate memory",
+                "bfc_arena",
+            )
+        ):
+            return
+        try:
+            self.models_processor.request_ort_arena_shrink()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as e:
+            print(f"[WARN] Could not reclaim VRAM after an out-of-memory error: {e}")
+
+        # Shared by all workers: one toast every 10 s, not one per failed frame.
+        now = time.monotonic()
+        last_warn = getattr(self.main_window, "_last_cuda_oom_toast_ts", None)
+        if last_warn is not None and now - last_warn < 10.0:
+            return
+        self.main_window._last_cuda_oom_toast_ts = now
+        self.main_window.display_toast_signal.emit(
+            "Out of VRAM",
+            "Not enough VRAM to swap a face, so the original face is shown. "
+            "Try fewer threads or lighter models.",
+            "warning",
+        )
+
     def swap_core(
         self,
         img: torch.Tensor,
@@ -9340,6 +9396,7 @@ class FrameWorker(threading.Thread):
                     swap,
                     cast(dict, parameters),
                     driving_kps=kps_all_crop,
+                    control=control,
                 )
             else:
                 swap = self.frame_edits.apply_face_expression_restorer(
@@ -9347,6 +9404,7 @@ class FrameWorker(threading.Thread):
                     swap,
                     cast(dict, parameters),
                     driving_kps=kps_all_crop,
+                    control=control,
                 )
 
         # Face editor beginning
@@ -9859,6 +9917,7 @@ class FrameWorker(threading.Thread):
                         swap,
                         cast(dict, parameters),
                         driving_kps=kps_all_crop,
+                        control=control,
                     )
                 else:
                     swap = self.frame_edits.apply_face_expression_restorer(
@@ -9866,6 +9925,7 @@ class FrameWorker(threading.Thread):
                         swap,
                         cast(dict, parameters),
                         driving_kps=kps_all_crop,
+                        control=control,
                     )
 
             # Face Editor (After First)
@@ -9982,6 +10042,7 @@ class FrameWorker(threading.Thread):
                         swap,
                         cast(dict, parameters),
                         driving_kps=kps_all_crop,
+                        control=control,
                     )
                 else:
                     swap = self.frame_edits.apply_face_expression_restorer(
@@ -9989,6 +10050,7 @@ class FrameWorker(threading.Thread):
                         swap,
                         cast(dict, parameters),
                         driving_kps=kps_all_crop,
+                        control=control,
                     )
 
             # Editor (After Second)
@@ -10700,7 +10762,15 @@ class FrameWorker(threading.Thread):
                     swap_mask, native_swap_mask, native_mask_strength
                 )
 
+            # Only on a swapped face, never when swap_core just edits the original.
+            _iris_color_active = parameters.get("IrisColorEnableToggle", False) and (
+                valid_s_e is not None
+                or (swapper_model == "DeepFaceLive (DFM)" and bool(dfm_model_name))
+            )
+
             if is_perspective_crop:
+                if _iris_color_active:
+                    swap = iris_color.apply(t512_mask(swap), parameters, self)
                 if _swap_core_perf is not None:
                     _swap_core_perf.mark("sc_perspective_out")
                     self._merge_swap_core_perf_stages_from_collector(_swap_core_perf)
@@ -10731,6 +10801,9 @@ class FrameWorker(threading.Thread):
             if swap.shape[-1] != 512:
                 swap = t512_mask(swap)
                 swap_mask = t512_mask(swap_mask)
+
+            if _iris_color_active:
+                swap = iris_color.apply(swap, parameters, self)
 
             # Hair Matting (MODNet): keep the target's own hair out from under the
             # swapped face (or just soften the hairline band), right before the

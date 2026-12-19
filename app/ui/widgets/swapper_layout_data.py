@@ -1,4 +1,5 @@
 from typing import Any
+import app.processors.iris_color as iris_color
 import app.ui.widgets.actions.control_actions as control_actions
 
 MASK_SHOW_OPTIONS = ["swap_mask", "diff", "texture"]
@@ -488,6 +489,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Mix equalized L with original L (1 = full CLAHE).",
         },
     },
+    "Iris Color": iris_color.build_layout_section(),
     "Swap strength and likeness": {
         "StrengthEnableToggle": {
             "level": 1,

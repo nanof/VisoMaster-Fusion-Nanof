@@ -89,6 +89,60 @@ class FaceDetectors:
             self.models_processor.unload_model(self.current_detector_model)
             self.current_detector_model = None
 
+    # Extra border, as a fraction of each side, for the close-up retry in run_detect.
+    LARGE_FACE_PAD_FRAC: float = 0.25
+
+    @staticmethod
+    def _pad_image_for_detection(
+        img: torch.Tensor, pad_frac: float
+    ) -> tuple[torch.Tensor, int, int]:
+        """Pad a CHW image on every side by repeating its edge pixels.
+
+        RetinaFace and SCRFD2.5g top out at stride-32 anchors, so a face that fills
+        the image can score below threshold. The border makes it relatively smaller.
+        """
+        h, w = int(img.shape[1]), int(img.shape[2])
+        pad_x = max(1, round(w * pad_frac))
+        pad_y = max(1, round(h * pad_frac))
+        padded = torch.nn.functional.pad(
+            img.unsqueeze(0), (pad_x, pad_x, pad_y, pad_y), mode="replicate"
+        ).squeeze(0)
+        return padded, pad_x, pad_y
+
+    @staticmethod
+    def _unpad_detection_outputs(
+        det: np.ndarray, kpss_5: np.ndarray, kpss: np.ndarray, pad_x: int, pad_y: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Shift boxes (N, 4) and keypoints (N, K, 2) back to the unpadded image."""
+        if len(det) == 0:
+            return det, kpss_5, kpss
+        offset = np.array([pad_x, pad_y], dtype=np.float32)
+        det = np.asarray(det, dtype=np.float32) - np.tile(offset, 2)
+        kpss_5 = np.asarray(kpss_5, dtype=np.float32) - offset
+        kpss = np.asarray(kpss, dtype=np.float32) - offset
+        return det, kpss_5, kpss
+
+    @staticmethod
+    def _should_retry_with_padding(
+        img: torch.Tensor, detect_mode: str, input_size: tuple[int, int]
+    ) -> bool:
+        """Whether a missed close-up is plausible enough to pay for a second pass.
+
+        Landscape 16:9 frames are scaled to 360 px high even at 640x640, where the
+        largest anchors still cover a full-height face, so they never retry.
+        """
+        if (
+            detect_mode not in ("RetinaFace", "SCRFD")
+            or not isinstance(img, torch.Tensor)
+            or img.ndim != 3
+        ):
+            return False
+        img_h, img_w = int(img.shape[1]), int(img.shape[2])
+        if min(img_h, img_w) < 2:
+            return False
+        in_w, in_h = int(input_size[0]), int(input_size[1])
+        return min(in_h, round(in_w * img_h / img_w)) >= 400
+
     def __init__(self, models_processor: "ModelsProcessor"):
         """
         Initialises the FaceDetectors instance.
@@ -805,11 +859,13 @@ class FaceDetectors:
         bypass_bytetrack=False,
         out_track_ids: list[int] | None = None,
         previous_detections=None,
+        large_face_pad_fallback: bool = True,
         **kwargs,
     ):
         """
         Main dispatcher for running face detection. Selects and runs the appropriate model.
-        Supports tracking via 'previous_detections'.
+        Supports tracking via 'previous_detections'. When nothing is found,
+        'large_face_pad_fallback' allows one more pass on a padded image (close-ups).
         """
         rotation_angles = rotation_angles or [0]
         use_multi_rotation = len(rotation_angles) > 1
@@ -997,6 +1053,23 @@ class FaceDetectors:
 
         # Run the detector — returns (det, kpss_5, kpss, det_scores)
         det, kpss_5, kpss, det_scores = detection_function(**args)
+        if (
+            large_face_pad_fallback
+            and len(det) == 0
+            and self._should_retry_with_padding(
+                img, detect_mode, args.get("input_size", input_size)
+            )
+        ):
+            padded_img, pad_x, pad_y = self._pad_image_for_detection(
+                img, self.LARGE_FACE_PAD_FRAC
+            )
+            # Landmarks are refined below on the real image: kwargs such as
+            # head_bboxes are in its coordinates, not the padded ones.
+            retry_args = {**args, "img": padded_img, "use_landmark_detection": False}
+            det, kpss_5, kpss, det_scores = detection_function(**retry_args)
+            det, kpss_5, kpss = self._unpad_detection_outputs(
+                det, kpss_5, kpss, pad_x, pad_y
+            )
 
         # BT-02: guarantee det_scores is always a 1-D array so downstream boolean
         # indexing and math operations behave consistently (some detectors return (N,1))

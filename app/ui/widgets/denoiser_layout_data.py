@@ -99,11 +99,15 @@ DENOISER_LAYOUT_DATA: Any = {
             "widget_type": "SelectionBox",
             "label": "Denoiser Mode (Before)",
             "control_name": "DenoiserModeSelectionBefore",
-            "options": ["Single Step (Fast)", "Full Restore (DDIM)"],
+            "options": [
+                "Single Step (Fast)",
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
             "default": "Single Step (Fast)",
             "parentToggle": "DenoiserUNetEnableBeforeRestorersToggle",
             "requiredToggleValue": True,
-            "help": "Denoising mode for the pass before restorers. Single Step is generally faster.",
+            "help": "Denoising mode for the pass before restorers. Single Step is fastest; DPM++ 2M needs fewer steps than DDIM (6-8).",
         },
         "DenoiserSingleStepTimestepSliderBefore": {
             "level": 3,
@@ -132,8 +136,11 @@ DENOISER_LAYOUT_DATA: Any = {
             "parentToggle": "DenoiserUNetEnableBeforeRestorersToggle",
             "requiredToggleValue": True,
             "parentSelection": "DenoiserModeSelectionBefore",
-            "requiredSelectionValue": "Full Restore (DDIM)",
-            "help": "Number of DDIM steps for full restoration (Before Restorers). Higher = more detail, slower.",
+            "requiredSelectionValue": [
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
+            "help": "Number of steps for full restoration (Before Restorers). Higher = more detail, slower.",
         },
         "DenoiserCFGScaleDecimalSliderBefore": {
             "level": 3,
@@ -148,8 +155,11 @@ DENOISER_LAYOUT_DATA: Any = {
             "parentToggle": "DenoiserUNetEnableBeforeRestorersToggle",
             "requiredToggleValue": True,
             "parentSelection": "DenoiserModeSelectionBefore",
-            "requiredSelectionValue": "Full Restore (DDIM)",
-            "help": "Classifier-Free Guidance scale for DDIM (Before Restorers). Higher = stronger adherence to K/V.",
+            "requiredSelectionValue": [
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
+            "help": "Classifier-Free Guidance scale for Full Restore (Before Restorers). Higher = stronger adherence to K/V.",
         },
         "DenoiserLatentSharpeningDecimalSliderBefore": {
             "level": 3,
@@ -181,11 +191,15 @@ DENOISER_LAYOUT_DATA: Any = {
             "widget_type": "SelectionBox",
             "label": "Denoiser Mode (After)",
             "control_name": "DenoiserModeSelectionAfterFirst",
-            "options": ["Single Step (Fast)", "Full Restore (DDIM)"],
+            "options": [
+                "Single Step (Fast)",
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
             "default": "Single Step (Fast)",
             "parentToggle": "DenoiserAfterFirstRestorerToggle",
             "requiredToggleValue": True,
-            "help": "Denoising mode for the pass after first restorer. Single Step is generally faster.",
+            "help": "Denoising mode for the pass after first restorer. Single Step is fastest; DPM++ 2M needs fewer steps than DDIM (6-8).",
         },
         "DenoiserSingleStepTimestepSliderAfterFirst": {
             "level": 3,
@@ -214,8 +228,11 @@ DENOISER_LAYOUT_DATA: Any = {
             "parentToggle": "DenoiserAfterFirstRestorerToggle",
             "requiredToggleValue": True,
             "parentSelection": "DenoiserModeSelectionAfterFirst",
-            "requiredSelectionValue": "Full Restore (DDIM)",
-            "help": "Number of DDIM steps for full restoration (After First Restorer). Higher = more detail, slower.",
+            "requiredSelectionValue": [
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
+            "help": "Number of steps for full restoration (After First Restorer). Higher = more detail, slower.",
         },
         "DenoiserCFGScaleDecimalSliderAfterFirst": {
             "level": 3,
@@ -230,8 +247,11 @@ DENOISER_LAYOUT_DATA: Any = {
             "parentToggle": "DenoiserAfterFirstRestorerToggle",
             "requiredToggleValue": True,
             "parentSelection": "DenoiserModeSelectionAfterFirst",
-            "requiredSelectionValue": "Full Restore (DDIM)",
-            "help": "Classifier-Free Guidance scale for DDIM (After First Restorer). Higher = stronger adherence to K/V.",
+            "requiredSelectionValue": [
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
+            "help": "Classifier-Free Guidance scale for Full Restore (After First Restorer). Higher = stronger adherence to K/V.",
         },
         "DenoiserLatentSharpeningDecimalSliderAfterFirst": {
             "level": 3,
@@ -263,11 +283,15 @@ DENOISER_LAYOUT_DATA: Any = {
             "widget_type": "SelectionBox",
             "label": "Denoiser Mode (After)",
             "control_name": "DenoiserModeSelectionAfter",
-            "options": ["Single Step (Fast)", "Full Restore (DDIM)"],
+            "options": [
+                "Single Step (Fast)",
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
             "default": "Single Step (Fast)",
             "parentToggle": "DenoiserAfterRestorersToggle",
             "requiredToggleValue": True,
-            "help": "Denoising mode for the pass after restorers. Single Step is generally faster.",
+            "help": "Denoising mode for the pass after restorers. Single Step is fastest; DPM++ 2M needs fewer steps than DDIM (6-8).",
         },
         "DenoiserSingleStepTimestepSliderAfter": {
             "level": 3,
@@ -296,8 +320,11 @@ DENOISER_LAYOUT_DATA: Any = {
             "parentToggle": "DenoiserAfterRestorersToggle",
             "requiredToggleValue": True,
             "parentSelection": "DenoiserModeSelectionAfter",
-            "requiredSelectionValue": "Full Restore (DDIM)",
-            "help": "Number of DDIM steps for full restoration (After Restorers). Higher = more detail, slower.",
+            "requiredSelectionValue": [
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
+            "help": "Number of steps for full restoration (After Restorers). Higher = more detail, slower.",
         },
         "DenoiserCFGScaleDecimalSliderAfter": {
             "level": 3,
@@ -312,8 +339,11 @@ DENOISER_LAYOUT_DATA: Any = {
             "parentToggle": "DenoiserAfterRestorersToggle",
             "requiredToggleValue": True,
             "parentSelection": "DenoiserModeSelectionAfter",
-            "requiredSelectionValue": "Full Restore (DDIM)",
-            "help": "Classifier-Free Guidance scale for DDIM (After Restorers). Higher = stronger adherence to K/V.",
+            "requiredSelectionValue": [
+                "Full Restore (DDIM)",
+                "Full Restore (DPM++ 2M)",
+            ],
+            "help": "Classifier-Free Guidance scale for Full Restore (After Restorers). Higher = stronger adherence to K/V.",
         },
         "DenoiserLatentSharpeningDecimalSliderAfter": {
             "level": 3,

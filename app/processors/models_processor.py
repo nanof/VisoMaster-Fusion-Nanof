@@ -3375,6 +3375,68 @@ class ModelsProcessor(QtCore.QObject):
         return steps_out
 
     @staticmethod
+    def make_dpm_timesteps(
+        num_steps: int,
+        alphas_cumprod: np.ndarray,
+        t_start: int = 900,
+        t_end: int = 1,
+    ) -> np.ndarray:
+        """Strictly ascending DDPM indices spaced uniformly in log-SNR.
+
+        Linear spacing makes the 2M extrapolation blow up near t = 0; uniform log-SNR
+        keeps consecutive step sizes similar.
+        """
+        num_ddpm = len(alphas_cumprod)
+        hi = max(0, min(int(t_start), num_ddpm - 1))
+        lo = max(0, min(int(t_end), hi))
+        n = max(1, min(int(num_steps), hi - lo + 1))
+        if n == 1:
+            return np.array([hi], dtype=np.int64)
+
+        ac = np.clip(alphas_cumprod, 1e-8, 1.0 - 1e-8)
+        lambdas = 0.5 * (np.log(ac) - np.log(1.0 - ac))
+        sub_lambdas = lambdas[lo : hi + 1]
+        targets = np.linspace(lambdas[lo], lambdas[hi], n)
+        raw = [lo + int(np.argmin(np.abs(sub_lambdas - value))) for value in targets]
+        return np.unique(np.asarray(raw, dtype=np.int64))
+
+    @staticmethod
+    def make_dpm2m_coefficients(
+        dpm_timesteps: np.ndarray, alphas_cumprod: np.ndarray
+    ) -> list[tuple[float, float, float, float, float]]:
+        """Per-step DPM-Solver++ (2M) coefficients, from the noisiest step down.
+
+        Each item is (alpha, sigma, sigma_ratio, coeff_x0, inv_2r). inv_2r is 0 on
+        first-order steps; the last step only predicts x0 and has no update.
+        """
+        ac = np.clip(
+            alphas_cumprod[np.flip(dpm_timesteps)].astype(np.float64), 1e-8, 1.0 - 1e-8
+        )
+        alpha, sigma = np.sqrt(ac), np.sqrt(1.0 - ac)
+        lam = np.log(alpha) - np.log(sigma)
+        n = len(ac)
+        coefficients = []
+        for k in range(n):
+            sigma_ratio = coeff_x0 = inv_2r = 0.0
+            if k < n - 1:
+                h = lam[k + 1] - lam[k]
+                sigma_ratio = sigma[k + 1] / sigma[k]
+                coeff_x0 = -alpha[k + 1] * np.expm1(-h)
+                # Short schedules finish with a first-order step for stability.
+                if k >= 1 and not (n < 15 and k == n - 2):
+                    inv_2r = min(h / (2.0 * (lam[k] - lam[k - 1])), 0.55)
+            coefficients.append(
+                (
+                    float(alpha[k]),
+                    float(sigma[k]),
+                    float(sigma_ratio),
+                    float(coeff_x0),
+                    float(inv_2r),
+                )
+            )
+        return coefficients
+
+    @staticmethod
     def make_ddim_sampling_parameters(
         alphacums: np.ndarray,
         ddim_timesteps: np.ndarray,
@@ -3959,7 +4021,7 @@ class ModelsProcessor(QtCore.QObject):
     ) -> torch.Tensor:
         """
         Runs the Diffusion-based Denoiser/Restorer (ReF-LDM).
-        Supports 'Single Step' (Fast) and 'Full Restore' (DDIM) modes.
+        Supports 'Single Step' (Fast) and 'Full Restore' (DDIM or DPM++ 2M) modes.
         Also handles pixel sharpening and histogram matching for color consistency.
         Features NaN-safe DDIM scheduling and post-VAE hot-pixel neutralization.
         """
@@ -4015,7 +4077,7 @@ class ModelsProcessor(QtCore.QObject):
                 return image_cxhxw_uint8
 
         if (
-            denoiser_mode == "Full Restore (DDIM)"
+            denoiser_mode in ("Full Restore (DDIM)", "Full Restore (DPM++ 2M)")
             and use_reference_exclusive_path
             and not kv_tensor_map_for_this_run
         ):
@@ -4169,52 +4231,61 @@ class ModelsProcessor(QtCore.QObject):
             else:
                 final_denoised_latent_x0_scaled = raw_estimated_x0
 
-        # --- PROCESS: Full Restore (DDIM) ---
-        elif denoiser_mode == "Full Restore (DDIM)":
+        # --- PROCESS: Full Restore (DDIM / DPM++ 2M) ---
+        elif denoiser_mode in ("Full Restore (DDIM)", "Full Restore (DPM++ 2M)"):
             num_ddpm_timesteps = self.alphas_cumprod_np.shape[0]
 
-            _ddim_cache_key = (denoiser_ddim_steps, denoiser_ddim_eta)
-            with self._ddim_cache_lock:
-                if _ddim_cache_key in self._ddim_schedule_cache:
-                    self._ddim_schedule_cache.move_to_end(_ddim_cache_key)
-                else:
-                    _ddim_raw_np = ModelsProcessor.make_ddim_timesteps(
-                        ddim_discr_method="uniform",
-                        num_ddim_timesteps=denoiser_ddim_steps,
-                        num_ddpm_timesteps=num_ddpm_timesteps,
-                        verbose=DEBUG_DENOISER,
-                    )
-                    _sig_np, _alp_np, _alp_prev_np = (
-                        ModelsProcessor.make_ddim_sampling_parameters(
-                            alphacums=self.alphas_cumprod_np,
-                            ddim_timesteps=_ddim_raw_np,
-                            eta=denoiser_ddim_eta,
+            dpm_coefficients = None
+            if denoiser_mode == "Full Restore (DPM++ 2M)":
+                _ddim_raw_ddpm_timesteps_np = ModelsProcessor.make_dpm_timesteps(
+                    denoiser_ddim_steps, self.alphas_cumprod_np
+                )
+                dpm_coefficients = ModelsProcessor.make_dpm2m_coefficients(
+                    _ddim_raw_ddpm_timesteps_np, self.alphas_cumprod_np
+                )
+            else:
+                _ddim_cache_key = (denoiser_ddim_steps, denoiser_ddim_eta)
+                with self._ddim_cache_lock:
+                    if _ddim_cache_key in self._ddim_schedule_cache:
+                        self._ddim_schedule_cache.move_to_end(_ddim_cache_key)
+                    else:
+                        _ddim_raw_np = ModelsProcessor.make_ddim_timesteps(
+                            ddim_discr_method="uniform",
+                            num_ddim_timesteps=denoiser_ddim_steps,
+                            num_ddpm_timesteps=num_ddpm_timesteps,
                             verbose=DEBUG_DENOISER,
                         )
-                    )
-                    _ddim_sigmas = torch.from_numpy(_sig_np).float().to(self.device)
-                    _ddim_alphas = torch.from_numpy(_alp_np).float().to(self.device)
-                    _ddim_alphas_prev = (
-                        torch.from_numpy(_alp_prev_np).float().to(self.device)
-                    )
-                    _ddim_sqrt_1m = torch.sqrt(torch.clamp(1.0 - _ddim_alphas, min=0.0))
-                    if len(self._ddim_schedule_cache) >= self._DDIM_CACHE_MAX:
-                        self._ddim_schedule_cache.popitem(last=False)
-                    self._ddim_schedule_cache[_ddim_cache_key] = (
-                        _ddim_raw_np,
-                        _ddim_sigmas,
-                        _ddim_alphas,
-                        _ddim_alphas_prev,
-                        _ddim_sqrt_1m,
-                    )
+                        _sig_np, _alp_np, _alp_prev_np = (
+                            ModelsProcessor.make_ddim_sampling_parameters(
+                                alphacums=self.alphas_cumprod_np,
+                                ddim_timesteps=_ddim_raw_np,
+                                eta=denoiser_ddim_eta,
+                                verbose=DEBUG_DENOISER,
+                            )
+                        )
+                        _ddim_sigmas = torch.from_numpy(_sig_np).float().to(self.device)
+                        _ddim_alphas = torch.from_numpy(_alp_np).float().to(self.device)
+                        _ddim_alphas_prev = (
+                            torch.from_numpy(_alp_prev_np).float().to(self.device)
+                        )
+                        _ddim_sqrt_1m = torch.sqrt(torch.clamp(1.0 - _ddim_alphas, min=0.0))
+                        if len(self._ddim_schedule_cache) >= self._DDIM_CACHE_MAX:
+                            self._ddim_schedule_cache.popitem(last=False)
+                        self._ddim_schedule_cache[_ddim_cache_key] = (
+                            _ddim_raw_np,
+                            _ddim_sigmas,
+                            _ddim_alphas,
+                            _ddim_alphas_prev,
+                            _ddim_sqrt_1m,
+                        )
 
-                (
-                    _ddim_raw_ddpm_timesteps_np,
-                    ddim_sigmas,
-                    ddim_alphas,
-                    ddim_alphas_prev,
-                    ddim_sqrt_one_minus_alphas,
-                ) = self._ddim_schedule_cache[_ddim_cache_key]
+                    (
+                        _ddim_raw_ddpm_timesteps_np,
+                        ddim_sigmas,
+                        ddim_alphas,
+                        ddim_alphas_prev,
+                        ddim_sqrt_one_minus_alphas,
+                    ) = self._ddim_schedule_cache[_ddim_cache_key]
 
             current_latent_xt_scaled = torch.randn(
                 lq_latent_x0_scaled_for_unet.shape,
@@ -4266,6 +4337,7 @@ class ModelsProcessor(QtCore.QObject):
                 unet_input_uncond = None
                 false_tensor_for_unet = None
 
+            prev_pred_x0: torch.Tensor | None = None
             for i, step_ddpm_idx in enumerate(time_range_ddpm_indices):
                 index_for_schedules = total_steps - 1 - i
 
@@ -4314,6 +4386,31 @@ class ModelsProcessor(QtCore.QObject):
                     e_t = e_t_uncond + denoiser_cfg_scale * (e_t_cond - e_t_uncond)
 
                 e_t = torch.nan_to_num(e_t, nan=0.0, posinf=3.5, neginf=-3.5)
+
+                if dpm_coefficients is not None:
+                    alpha_i, sigma_i, sigma_ratio, coeff_x0, inv_2r = dpm_coefficients[
+                        i
+                    ]
+                    # A new tensor each step: prev_pred_x0 still needs the last one.
+                    pred_x0_scaled_current_step = torch.nan_to_num(
+                        (current_latent_xt_scaled - sigma_i * e_t) / alpha_i,
+                        nan=0.0,
+                        posinf=2.8,
+                        neginf=-2.8,
+                    ).clamp_(-2.8, 2.8)
+                    if i < total_steps - 1:
+                        x0_estimate = pred_x0_scaled_current_step
+                        if prev_pred_x0 is not None and inv_2r > 0.0:
+                            x0_estimate = (
+                                x0_estimate + inv_2r * (x0_estimate - prev_pred_x0)
+                            ).clamp_(-2.8, 2.8)
+                        current_latent_xt_scaled = (
+                            sigma_ratio * current_latent_xt_scaled
+                            + coeff_x0 * x0_estimate
+                        )
+                        prev_pred_x0 = pred_x0_scaled_current_step
+                    continue
+
                 schedule_idx_tensor = torch.tensor(
                     [index_for_schedules], device=self.device, dtype=torch.long
                 )

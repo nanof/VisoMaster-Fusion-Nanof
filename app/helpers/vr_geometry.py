@@ -351,19 +351,11 @@ class VRGeometry:
         width_deg = width_px * self.deg_per_pixel
         height_deg = height_px / max(self.frame_height - 1, 1) * self.lat_span_deg
 
-        # Equirectangular projection compresses longitude towards the poles, so
-        # a face at high elevation spans more degrees than its pixel width
-        # suggests: true angular width ≈ pixel width / cos(latitude).
-        #
-        # cos_phi is clamped to 0.35 (≈70° latitude) to cap the correction at
-        # ~2.9×.  An earlier clamp of 0.1 allowed up to 10× amplification near
-        # the poles, which produced extreme FOVs and garbage landmarks ("eye
-        # sideways, mouth near ear") for faces at the top or bottom of frame.
-        # The secondary cap of 2× the raw width keeps the corrected value
-        # continuous with the uncorrected one for near-pole detections.
-        cos_phi = math.cos(math.radians(phi_deg))
-        width_deg_corrected = width_deg / max(cos_phi, 0.35)
-        width_deg = min(width_deg_corrected, width_deg * 2.0)
+        # Equirectangular projection stretches longitude by 1 / cos(latitude), so
+        # a face of true angular width a spans a / cos(phi) degrees of pixels.
+        # Multiply by cos(phi) to recover it; the 0.15 floor (≈81° latitude)
+        # stops the width from collapsing near the poles.
+        width_deg *= max(math.cos(math.radians(phi_deg)), 0.15)
         return width_deg, height_deg
 
     # ------------------------------------------------------------------

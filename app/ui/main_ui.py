@@ -43,6 +43,7 @@ from app.ui.widgets.event_filters import (
 from app.ui.widgets import ui_workers
 from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
 from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
+from app.processors import iris_color
 from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
 from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
 from app.ui.widgets.face_editor_layout_data import FACE_EDITOR_LAYOUT_DATA
@@ -63,6 +64,11 @@ from app.processors.models_data import (
 # --- Constants ---
 DENOISER_MODE_SINGLE_STEP = "Single Step (Fast)"
 DENOISER_MODE_FULL_RESTORE = "Full Restore (DDIM)"
+DENOISER_MODE_FULL_RESTORE_DPM2M = "Full Restore (DPM++ 2M)"
+DENOISER_FULL_RESTORE_MODES = (
+    DENOISER_MODE_FULL_RESTORE,
+    DENOISER_MODE_FULL_RESTORE_DPM2M,
+)
 
 ParametersWidgetTypes = Dict[
     str,
@@ -86,6 +92,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     model_loading_signal = QtCore.Signal()
     model_loaded_signal = QtCore.Signal()
     display_messagebox_signal = QtCore.Signal(str, str, QtWidgets.QWidget)
+    display_toast_signal = QtCore.Signal(str, str, str)  # title, message, style
 
     def initialize_variables(self):
         self.video_loader_worker: ui_workers.TargetMediaLoaderWorker | None = None
@@ -225,6 +232,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         self.display_messagebox_signal.connect(
             partial(common_widget_actions.create_and_show_messagebox, self)
+        )
+        # Queued: emitted from frame workers, and a Toast is a widget.
+        self.display_toast_signal.connect(
+            partial(common_widget_actions.create_and_show_toast_message, self),
+            QtCore.Qt.ConnectionType.QueuedConnection,
         )
         self.last_seek_read_failed = False
         self.embedding_editor_window = None
@@ -682,6 +694,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             data_type="parameter",
         )
         self._connect_mask_show_selection_sync()
+        self._setup_iris_color_widget_decorations()
         layout_actions.add_widgets_to_tab_layout(
             self,
             LAYOUT_DATA=SETTINGS_LAYOUT_DATA,
@@ -881,8 +894,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         is_single_step_mode = current_mode == DENOISER_MODE_SINGLE_STEP
         set_widget_visibility(single_step_widget, is_single_step_mode)
 
-        # Set visibility for Full Restore (DDIM) controls
-        is_full_restore_mode = current_mode == DENOISER_MODE_FULL_RESTORE
+        # Set visibility for Full Restore (DDIM / DPM++ 2M) controls
+        is_full_restore_mode = current_mode in DENOISER_FULL_RESTORE_MODES
         set_widget_visibility(ddim_steps_widget, is_full_restore_mode)
         set_widget_visibility(cfg_scale_widget, is_full_restore_mode)
 
@@ -1918,6 +1931,61 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def _sync_face_mask_button_presentation(self):
         return
+
+    def _setup_iris_color_widget_decorations(self):
+        """Attach color swatch icons and hue gradient styling to Iris Color widgets."""
+        try:
+            widgets = getattr(self, "parameter_widgets", None) or {}
+            combo = widgets.get("IrisColorSelection")
+            hue = widgets.get("IrisColorHueSlider")
+            sat = widgets.get("IrisColorSaturationSlider")
+            if combo is None or hue is None or sat is None:
+                return
+            if not all(k in widgets for k in iris_color.CHANNELS):
+                return
+
+            combo.setIconSize(QtCore.QSize(22, 14))
+
+            def _set_swatch(name: str, color: tuple[float, float, float] | None) -> None:
+                if color is None:
+                    return
+                row = combo.findText(name)
+                if row >= 0:
+                    tile = QtGui.QPixmap(22, 14)
+                    tile.fill(QtGui.QColor(*(int(round(v)) for v in color)))
+                    combo.setItemIcon(row, QtGui.QIcon(tile))
+
+            for preset_name, preset_rgb in iris_color.PALETTE.items():
+                _set_swatch(preset_name, preset_rgb)
+
+            hue.setStyleSheet(
+                "ParameterSlider::groove:horizontal { height: 7px; border-radius: 3px;"
+                "background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #ef5350,stop:0.167 #ffdb33,"
+                "stop:0.333 #57ea4e,stop:0.5 #3ee1e7,stop:0.667 #3d55ff,stop:0.833 #e43ee4,stop:1 #ef5350); }"
+                "ParameterSlider::sub-page:horizontal,ParameterSlider::add-page:horizontal {background:transparent;}"
+            )
+
+            def _redraw_custom_swatches(*_args) -> None:
+                data = {
+                    k: widgets[k].value()
+                    for k in (
+                        *iris_color.CHANNELS,
+                        "IrisColorHueSlider",
+                        "IrisColorSaturationSlider",
+                    )
+                }
+                for mode in (iris_color.HUE, iris_color.RGB):
+                    data["IrisColorSelection"] = mode
+                    _set_swatch(mode, iris_color.selected_color(data))
+
+            for slider_widget in (hue, sat, *(widgets[k] for k in iris_color.CHANNELS)):
+                slider_widget.valueChanged.connect(_redraw_custom_swatches)
+            combo.currentIndexChanged.connect(_redraw_custom_swatches)
+            _redraw_custom_swatches()
+        except Exception as exc:
+            print(
+                f"[WARN] Iris Color swatch decorations unavailable ({type(exc).__name__}): {exc}"
+            )
 
     def _connect_mask_show_selection_sync(self):
         if getattr(self, "_mask_show_selection_sync_installed", False):

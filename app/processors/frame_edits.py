@@ -195,12 +195,20 @@ class FrameEdits:
 
         return out
 
+    @staticmethod
+    def _bias_target_eye_ratio(eye_ratio: torch.Tensor, bias: float) -> torch.Tensor:
+        """Shift the target openness of a [source_l, source_r, target] ratio tensor."""
+        biased = eye_ratio.clone()
+        biased[:, -1] = torch.clamp(biased[:, -1] + bias, min=0.0)
+        return biased
+
     def apply_face_expression_restorer(
         self,
         driving: torch.Tensor,
         target: torch.Tensor,
         parameters: dict,
         driving_kps: np.ndarray = None,
+        control: dict | None = None,
     ) -> torch.Tensor:
         """
         Restores the expression of the face using the LivePortrait model pipeline.
@@ -236,7 +244,8 @@ class FrameEdits:
         with stream_context:
             with expression_lp_stitch_profile_scope(self.models_processor):
                 # --- CONFIGURATION ---
-                use_mean_eyes = parameters.get("LandmarkMeanEyesToggle", False)
+                # A global setting: it lives in control, never in the face parameters.
+                use_mean_eyes = (control or {}).get("LandmarkMeanEyesToggle", False)
                 # Sanitized Mode Selection
                 mode_raw = parameters.get("FaceExpressionModeSelection", "Advanced")
                 mode = mode_raw.strip() if isinstance(mode_raw, str) else "Advanced"
@@ -680,6 +689,12 @@ class FrameEdits:
                                 "FaceExpressionRetargetingEyesMultiplierBothDecimalSlider",
                                 1.0,
                             )
+                            eye_bias = float(
+                                parameters.get(
+                                    "FaceExpressionRetargetingEyesBiasBothDecimalSlider",
+                                    0.0,
+                                )
+                            )
     
                             if (
                                 flag_normalize_eyes
@@ -693,8 +708,13 @@ class FrameEdits:
                                     device=self.models_processor.device,
                                 )
     
+                            eye_ratio_input = target_eye_ratio * eye_mult
+                            if eye_bias != 0.0:
+                                eye_ratio_input = self._bias_target_eye_ratio(
+                                    eye_ratio_input, eye_bias
+                                )
                             eyes_retarget_delta = self.models_processor.lp_retarget_eye(
-                                x_s, target_eye_ratio * eye_mult, face_editor_type
+                                x_s, eye_ratio_input, face_editor_type
                             )
     
                         if (
@@ -957,6 +977,7 @@ class FrameEdits:
         target: torch.Tensor,
         parameters: dict,
         driving_kps: np.ndarray = None,
+        control: dict | None = None,
     ) -> torch.Tensor:
         """Transfer expression onto the swapped face using PerformRecast.
 
@@ -996,7 +1017,7 @@ class FrameEdits:
         recast.prewarm()
 
         with stream_context, torch.inference_mode():
-            use_mean_eyes = parameters.get("LandmarkMeanEyesToggle", False)
+            use_mean_eyes = (control or {}).get("LandmarkMeanEyesToggle", False)
 
             mode = parameters.get("RecastModeSelection", "Enhancement")
             if isinstance(mode, str):
@@ -1208,7 +1229,7 @@ class FrameEdits:
         Returns:
             torch.Tensor: The manipulated face image.
         """
-        use_mean_eyes = parameters.get("LandmarkMeanEyesToggle", False)
+        use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
         interp_mode = (
             self.interpolation_expression_faceeditor_back
             if self.interpolation_expression_faceeditor_back is not None
