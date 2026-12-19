@@ -38,7 +38,7 @@ def _initial_stylesheet() -> str:
                 return style
     except (OSError, ValueError, AttributeError):
         pass
-    with open("app/ui/styles/true_dark_styles.qss", "r") as f:
+    with open("app/ui/styles/true_dark_styles.qss", "r", encoding="utf-8") as f:
         _style = f.read()
     return (
         qdarktheme.load_stylesheet(theme="dark", custom_colors={"primary": "#4090a3"})

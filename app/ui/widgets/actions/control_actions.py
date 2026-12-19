@@ -383,7 +383,7 @@ def build_theme_stylesheet(theme_name: str) -> str:
         return ""
     filename, base_theme, primary = entry
     styles_dir = Path(__file__).resolve().parent.parent.parent / "styles"
-    with open(styles_dir / filename, "r") as f:  # pylint: disable=unspecified-encoding
+    with open(styles_dir / filename, "r", encoding="utf-8") as f:
         _style = f.read()
     return (
         qdarktheme.load_stylesheet(

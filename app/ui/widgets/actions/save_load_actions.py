@@ -668,6 +668,10 @@ def load_saved_workspace(
             for control_name, control_value in control.items():
                 main_window.control[control_name] = control_value
 
+            # Before any media or face is loaded: otherwise those models are built
+            # for the default provider (TensorRT) and discarded at the end.
+            control_actions.apply_saved_execution_provider(main_window)
+
             # Add target medias
             target_medias_data = data.get("target_medias_data", [])
             target_medias_files_list = []

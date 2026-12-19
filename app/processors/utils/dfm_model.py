@@ -194,9 +194,18 @@ class DFMModel:
             )
 
         outputs = self._sess.get_outputs()
-        binding_outputs = []
+        binding_outputs: list[torch.Tensor | None] = []
 
-        for idx, output in enumerate(outputs):
+        for output in outputs:
+            if self._has_dynamic_shape(output.shape):
+                # PyTorch DFL exports leave H/W symbolic: let ORT allocate the
+                # buffer instead of binding a 1x1 placeholder it would reject.
+                binding_outputs.append(None)
+                io_binding.bind_output(
+                    name=output.name, device_type=self.device, device_id=0
+                )
+                continue
+
             shape = self.convert_shape(output.shape)
             np_kind = _ort_warmup_numpy_dtype_for_input(output)
             torch_dtype = _numpy_scalar_type_to_torch_dtype(np_kind)
@@ -212,7 +221,7 @@ class DFMModel:
                 device_id=0,
                 element_type=np.dtype(np_kind),
                 shape=shape,
-                buffer_ptr=binding_outputs[idx].data_ptr(),
+                buffer_ptr=tensor_output.data_ptr(),
             )
 
         if self.device == "cuda":
@@ -229,6 +238,9 @@ class DFMModel:
         # and ORT writes them asynchronously on its own stream. They are read directly
         # below, so without this we can consume half-written data.
         io_binding.synchronize_outputs()
+
+        if any(t is None for t in binding_outputs):
+            binding_outputs = self._collect_dynamic_outputs(io_binding, binding_outputs)
 
         # Process outputs (resize, clip channels, and convert back to original dtype)
         out_face_mask = self.to_dtype(
@@ -391,6 +403,26 @@ class DFMModel:
             0, 2, 3, 1
         )  # Convert back to (N, H, W, 3)
         return img_out
+
+    @staticmethod
+    def _has_dynamic_shape(shape) -> bool:
+        """True if any non-batch dimension is unknown until the model runs."""
+        if not shape:
+            return True
+        return not all(str(dim).isdigit() and int(dim) > 0 for dim in shape[1:])
+
+    def _collect_dynamic_outputs(self, io_binding, bound):
+        """Fill the ``None`` slots with the buffers ORT allocated."""
+        collected = []
+        for tensor, value in zip(bound, io_binding.get_outputs()):
+            if tensor is None:
+                try:
+                    # Copy: the buffer belongs to ORT and dies with the binding.
+                    tensor = torch.from_dlpack(value).clone()
+                except Exception:
+                    tensor = torch.from_numpy(value.numpy()).to(self.device)
+            collected.append(tensor)
+        return collected
 
     def convert_shape(self, shape):
         # Iterate over each dimension in the shape

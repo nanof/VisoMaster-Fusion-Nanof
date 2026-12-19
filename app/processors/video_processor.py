@@ -4300,8 +4300,10 @@ class VideoProcessor(QObject):
                         print(
                             f"[WARN] Catastrophic failure sending frame to virtualcam: {e}"
                         )
-                        self._virtcam_error_latch = True
                         self.disable_virtualcam()
+                        # After disabling, which clears the latch: otherwise the
+                        # camera is reopened (and fails again) on every frame.
+                        self._virtcam_error_latch = True
 
     def set_number_of_threads(self, value):
         """Updates the thread count for the *next* worker pool."""
@@ -8207,7 +8209,8 @@ class VideoProcessor(QObject):
         # Create concat manifest file
         concat_file = os.path.join(temp_audio_dir, "concat_manifest.txt")
         try:
-            with open(concat_file, "w") as f:
+            # FFmpeg reads the manifest as UTF-8 whatever the Windows code page is.
+            with open(concat_file, "w", encoding="utf-8") as f:
                 for audio_file in audio_files:
                     # FFmpeg concat demuxer expects absolute paths
                     abs_path = os.path.abspath(audio_file)
