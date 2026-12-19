@@ -152,6 +152,11 @@ landmark_point_counts = {
 # YawNet is absent on the same unmeasured grounds: it is a tiny CNN, but its output is
 # a unit biternion whose ANGLE is the product, so a small fp16 drift in (cos, sin) is a
 # silently wrong pose rather than a visible artefact. It costs ~0.3 ms in fp32.
+#
+# Also measured on an RTX 5070 Ti (fp16 vs an fp32 CPU reference) and kept out:
+#   * GPENBFR256 / GPENBFR512: ~25 dB, skin detail is visibly smoothed away.
+#   * PerformRecastMotionExtractor: NaN poses on some ordinary faces.
+#   * OSDFacePromptEncoder: 24 dB against 30 dB in fp32.
 
 # Restauradores (nombre en la UI) → ajustes globales (main_window.control) que deben cumplirse.
 # Se aplican al elegir el tipo o al activar el restorer si ya estaba seleccionado.
@@ -177,7 +182,7 @@ fp16_safe_models_list = [
     "LivePortraitStitching",
     "LivePortraitWarpingSpade",
     # --- PerformRecast ---
-    # Only F/M are fp16-safe. We tried building W (warping_module) and G
+    # Only F is fp16-safe (M returns NaN, see above). We tried building W (warping_module) and G
     # (spade_generator) as mixed-precision fp16 TensorRT engines from the fp32
     # ONNX, but in practice fp16 makes the generator emit degenerate / black
     # faces on many ordinary frames (the 5-D grid_sample / SPADE paths overflow
@@ -185,7 +190,6 @@ fp16_safe_models_list = [
     # skipped. This is exactly the caveat documented upstream, so W/G are kept
     # fp32 (intentionally absent from this list). Do NOT add them back.
     "PerformRecastAppearanceFeatureExtractor",
-    "PerformRecastMotionExtractor",
     # --- Detectors ---
     "RetinaFace",
     "SCRFD2.5g",
@@ -196,8 +200,10 @@ fp16_safe_models_list = [
     # --- Masking ---
     "FaceParser",
     "Occluder",
+    "MODNet",
     # --- Attributes ---
     "GenderAge",
+    "FaceReaging",
     # --- Upscaling ---
     "RealEsrganx2Plus",
     "RealEsrganx4Plus",
@@ -223,15 +229,13 @@ fp16_safe_models_list = [
     "FaceLandmark478",
     "FaceBlendShapes",
     # --- Restorers ---
-    "GPENBFR256",
     "GPENBFR256FP16",
-    "GPENBFR512",
     "CodeFormer",
     "VQFRv2",
     "RestoreFormerPlusPlus",
     "RestoreFormerFP16",
-    "OSDFacePromptEncoder",
     "OSDFaceVAEEncoder",
+    "OSDFaceVAEDecoder",
     # --- Recognition ---
     "Inswapper128ArcFace",
     "SimSwapArcFace",
@@ -252,6 +256,7 @@ fp16_safe_models_list = [
     "GhostFacev1",
     "GhostFacev2",
     "GhostFacev3",
+    "CSCS",
     # FaceFusion HyperSwap ONNX exports are fp16 (ResearchRAIL).
     "HyperSwapv1",
     "HyperSwapv2",
@@ -750,7 +755,6 @@ models_list = [
     },
     {
         # Trimap-free portrait matting used by the Hair Matting mask stage.
-        # NOT fp16-safe: unmeasured; keep it out of fp16_safe_models_list.
         "model_name": "MODNet",
         "local_path": f"{models_dir}/modnet_photographic_portrait_matting.onnx",
         "hash": "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9",

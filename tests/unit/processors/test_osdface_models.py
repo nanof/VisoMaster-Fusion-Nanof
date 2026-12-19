@@ -113,10 +113,10 @@ def test_osdface_is_exposed_as_face_restorer():
     assert "OSDFace is never replaced" in layout_source
     assert "OSDFace always runs every frame" in layout_source
     assert "OSDFacePromptEncoder" in MODELS_TOGGLE_MAP
-    assert "OSDFacePromptEncoder" in fp16_safe_models_list
+    assert "OSDFacePromptEncoder" not in fp16_safe_models_list
     assert "OSDFaceVAEEncoder" in fp16_safe_models_list
     assert "OSDFaceUNet" not in fp16_safe_models_list
-    assert "OSDFaceVAEDecoder" not in fp16_safe_models_list
+    assert "OSDFaceVAEDecoder" in fp16_safe_models_list
     assert FaceRestorers.osdface_model_names == (
         "OSDFacePromptEncoder",
         "OSDFaceVAEEncoder",
