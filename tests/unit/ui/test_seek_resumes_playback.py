@@ -9,6 +9,7 @@ from PySide6 import QtCore
 from app.processors.video_processor import VideoProcessor
 from app.ui.widgets.actions import video_control_actions as vca
 from app.ui.widgets.actions.video_seek_actions import ThumbnailTrackWidget
+from app.ui.widgets.event_filters import VideoSeekSliderEventFilter
 
 
 class _Slider:
@@ -149,3 +150,31 @@ def test_playback_clock_starts_at_the_seek_position_with_the_fps_cap(capped, exp
         ),
     )
     assert VideoProcessor._timeline_frame_from_ui(vp) == expected
+
+
+@pytest.mark.parametrize("playing", [True, False])
+def test_wheel_resumes_only_when_the_video_was_playing(window, monkeypatch, playing):
+    vp = window.video_processor
+    vp.processing = playing
+
+    def seek(main_window):
+        vp.processing = False
+
+    monkeypatch.setattr(vca, "advance_video_slider_by_n_frames", seek)
+    active = []
+    timer = SimpleNamespace(
+        isActive=lambda: bool(active), start=lambda: active.append(True)
+    )
+    wheel_filter = SimpleNamespace(main_window=window, _wheel_resume_timer=timer)
+    event = SimpleNamespace(
+        type=lambda: QtCore.QEvent.Type.Wheel,
+        angleDelta=lambda: QtCore.QPoint(0, 120),
+    )
+
+    for _ in range(3):
+        assert VideoSeekSliderEventFilter.eventFilter(wheel_filter, None, event)
+    assert len(active) == (3 if playing else 0)
+    assert window.played == []
+
+    VideoSeekSliderEventFilter._resume_after_wheel(wheel_filter)
+    assert window.played == ([40] if playing else [])

@@ -68,20 +68,38 @@ class videoSeekSliderLineEditEventFilter(QtCore.QObject):
 
 
 class VideoSeekSliderEventFilter(QtCore.QObject):
+    # Restarting playback on every wheel notch would stutter; wait for a short pause.
+    WHEEL_RESUME_DELAY_MS = 250
+
     def __init__(self, main_window: "MainWindow", parent=None):
         super().__init__(parent)
         self.main_window = main_window
+        self._wheel_resume_timer = QtCore.QTimer(self)
+        self._wheel_resume_timer.setSingleShot(True)
+        self._wheel_resume_timer.setInterval(self.WHEEL_RESUME_DELAY_MS)
+        self._wheel_resume_timer.timeout.connect(self._resume_after_wheel)
+
+    def _resume_after_wheel(self) -> None:
+        video_control_actions.resume_playback_after_seek_if_applicable(self.main_window)
 
     def eventFilter(self, slider, event):
         if event.type() == QtCore.QEvent.Type.Wheel:
             # Intercept mousewheel to use FrameSkipStepSlider logic
             delta = event.angleDelta().y()
+            # The first notch stops playback, so later ones rely on the running timer.
+            resume = delta != 0 and (
+                self._wheel_resume_timer.isActive()
+                or video_control_actions.is_preview_playing(self.main_window)
+            )
             if delta > 0:
                 # If wheel up (Advance)
                 video_control_actions.advance_video_slider_by_n_frames(self.main_window)
             elif delta < 0:
                 # If wheel down (Rewind)
                 video_control_actions.rewind_video_slider_by_n_frames(self.main_window)
+            if resume:
+                self.main_window._resume_playback_after_seek_pending = True
+                self._wheel_resume_timer.start()
 
             return True  # Stop QT from applying default values
 
