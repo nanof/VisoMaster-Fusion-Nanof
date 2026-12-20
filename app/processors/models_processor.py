@@ -2452,13 +2452,23 @@ class ModelsProcessor(QtCore.QObject):
         """TensorRT-native runtime object keyed like ONNX sessions (multi-GPU aware)."""
         return self.models_trt.get(self._ort_session_storage_key(model_name))
 
+    # CUDA devices cannot appear or vanish while the process runs; this is asked
+    # dozens of times per frame, so a positive answer is kept.
+    _physical_cuda_count_cache: int = 0
+
     def _physical_cuda_device_count(self) -> int:
+        cached = self._physical_cuda_count_cache
+        if cached > 0:
+            return cached
         if not torch.cuda.is_available():
             return 0
         try:
-            return max(0, int(torch.cuda.device_count()))
+            count = max(0, int(torch.cuda.device_count()))
         except Exception:
             return 0
+        if count > 0:
+            self._physical_cuda_count_cache = count
+        return count
 
     def get_ort_bind_device_type(self) -> str:
         """ORT IOBinding device string: cuda or cpu."""

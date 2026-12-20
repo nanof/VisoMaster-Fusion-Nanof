@@ -1622,7 +1622,12 @@ class VideoProcessor(QObject):
         except (TypeError, ValueError):
             thr = 0.35
         try:
-            small = cv2.resize(frame_rgb_uint8, (32, 32), interpolation=cv2.INTER_AREA)
+            # A coarse luminance histogram does not need every pixel: area-average
+            # one pixel in 16 (this runs for every frame, on the CPU).
+            _src = frame_rgb_uint8
+            if min(_src.shape[0], _src.shape[1]) >= 256:
+                _src = _src[::4, ::4]
+            small = cv2.resize(_src, (32, 32), interpolation=cv2.INTER_AREA)
             gray = (
                 0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2]
             ).astype(numpy.float32)

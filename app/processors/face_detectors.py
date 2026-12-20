@@ -62,6 +62,10 @@ def _finalize_out_track_ids(
         out_track_ids.extend([-1] * n)
 
 
+# Up to this many candidate boxes, NMS and sorting run on the CPU.
+_CPU_NMS_MAX_BOXES = 512
+
+
 class _BYTETRACK_ARGS:
     """BYTETracker parameters — populated from UI control values when available."""
 
@@ -241,11 +245,10 @@ class FaceDetectors:
             new_width = input_size[0]
             new_height = int(new_width * im_ratio)
 
-        # Use float for det_scale calculation initially for precision
-        det_scale = torch.tensor(
-            new_height / float(img_height),
-            device=self.models_processor.get_effective_torch_device(),
-        )
+        # Use float for det_scale calculation initially for precision.
+        # Kept on the CPU: it is only read back as a Python float, and a scalar
+        # on the GPU costs an upload and a blocking download per detection.
+        det_scale = torch.tensor(new_height / float(img_height))
 
         resize = self._get_cached_resize_det_prep(new_height, new_width)
         resized_img = resize(img)
@@ -464,18 +467,18 @@ class FaceDetectors:
         if not bboxes_list:
             return None, None, None
 
-        # Convert all raw detection lists to single GPU tensors.
+        # Convert all raw detection lists to single tensors. A handful of boxes
+        # is filtered faster on the CPU than through GPU uploads and downloads.
+        nms_device = (
+            "cpu"
+            if sum(len(b) for b in bboxes_list) <= _CPU_NMS_MAX_BOXES
+            else self.models_processor.get_effective_torch_device()
+        )
         scores_tensor = (
-            torch.from_numpy(np.vstack(scores_list))
-            .to(self.models_processor.get_effective_torch_device())
-            .squeeze()
+            torch.from_numpy(np.vstack(scores_list)).to(nms_device).squeeze()
         )
-        bboxes_tensor = torch.from_numpy(np.vstack(bboxes_list)).to(
-            self.models_processor.get_effective_torch_device()
-        )
-        kpss_tensor = torch.from_numpy(np.vstack(kpss_list)).to(
-            self.models_processor.get_effective_torch_device()
-        )
+        bboxes_tensor = torch.from_numpy(np.vstack(bboxes_list)).to(nms_device)
+        kpss_tensor = torch.from_numpy(np.vstack(kpss_list)).to(nms_device)
 
         bboxes_tensor = torch.as_tensor(bboxes_tensor, dtype=torch.float32)
         scores_tensor = torch.as_tensor(scores_tensor, dtype=torch.float32).reshape(-1)
@@ -537,10 +540,9 @@ class FaceDetectors:
                     det_scores[bindex],
                 )
             else:
-                bindex = torch.arange(
-                    det_boxes.shape[0],
-                    device=self.models_processor.get_effective_torch_device(),
-                )[:max_num]
+                bindex = torch.arange(det_boxes.shape[0], device=det_boxes.device)[
+                    :max_num
+                ]
                 det_boxes = det_boxes[bindex]
                 det_kpss = det_kpss[bindex]
                 det_scores = det_scores[bindex]
@@ -1349,12 +1351,7 @@ class FaceDetectors:
             fmc = 3
             # Process outputs from each feature map stride (8, 16, 32)
             for idx, stride in enumerate([8, 16, 32]):
-                # Get scores, bbox predictions, and keypoint predictions
-                scores, bbox_preds, kps_preds = (
-                    net_outs[idx],
-                    net_outs[idx + fmc] * stride,
-                    net_outs[idx + fmc * 2] * stride,
-                )
+                scores = net_outs[idx]
                 height, width = input_height // stride, input_width // stride
 
                 # Generate anchor centers (cache them for efficiency)
@@ -1372,20 +1369,24 @@ class FaceDetectors:
                     if len(self.center_cache) < 100:
                         self.center_cache[key] = anchor_centers
 
-                # Filter detections by score
+                # Filter detections by score, then decode only those anchors
+                # (a 640px input has 16800 of them and a frame holds a few faces).
                 pos_inds = np.where(scores >= score)[0]
+                anchor_pos = anchor_centers[pos_inds]
+                bbox_preds = net_outs[idx + fmc][pos_inds] * stride
+                kps_preds = net_outs[idx + fmc * 2][pos_inds] * stride
 
                 # Calculate bounding boxes from anchor centers and predictions
-                bboxes = np.stack(
+                pos_bboxes = np.stack(
                     [
-                        anchor_centers[:, 0] - bbox_preds[:, 0],
-                        anchor_centers[:, 1] - bbox_preds[:, 1],
-                        anchor_centers[:, 0] + bbox_preds[:, 2],
-                        anchor_centers[:, 1] + bbox_preds[:, 3],
+                        anchor_pos[:, 0] - bbox_preds[:, 0],
+                        anchor_pos[:, 1] - bbox_preds[:, 1],
+                        anchor_pos[:, 0] + bbox_preds[:, 2],
+                        anchor_pos[:, 1] + bbox_preds[:, 3],
                     ],
                     axis=-1,
                 )
-                pos_scores, pos_bboxes = scores[pos_inds], bboxes[pos_inds]
+                pos_scores = scores[pos_inds]
 
                 # If rotated, transform bboxes back to original orientation
                 if angle != 0 and len(pos_bboxes) > 0:
@@ -1421,12 +1422,11 @@ class FaceDetectors:
                     item
                     for i in range(0, kps_preds.shape[1], 2)
                     for item in (
-                        anchor_centers[:, i % 2] + kps_preds[:, i],
-                        anchor_centers[:, i % 2 + 1] + kps_preds[:, i + 1],
+                        anchor_pos[:, i % 2] + kps_preds[:, i],
+                        anchor_pos[:, i % 2 + 1] + kps_preds[:, i + 1],
                     )
                 ]
-                kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
-                pos_kpss = kpss[pos_inds]
+                pos_kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
 
                 # Handle multi-rotation logic (filtering by face orientation)
                 if do_rotation:

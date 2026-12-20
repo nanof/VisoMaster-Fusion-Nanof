@@ -16,6 +16,152 @@ import kornia.geometry.transform as kgm
 torchvision.disable_beta_transforms_warning()
 
 
+def warp_affine_cpu_matrix(
+    src: torch.Tensor,
+    matrix_2x3: np.ndarray,
+    dsize: tuple[int, int],
+    mode: str = "bilinear",
+    padding_mode: str = "zeros",
+    align_corners: bool = True,
+) -> torch.Tensor:
+    """``kornia.warp_affine`` for one BCHW float image and a NumPy 2x3 matrix.
+
+    Kornia builds and inverts the normalized matrix on the GPU and validates it
+    with a couple of dozen blocking read-backs per call. Here that 3x3 math is
+    done on the CPU and the GPU only samples the image.
+    """
+    src_h, src_w = src.shape[-2:]
+    dst_h, dst_w = dsize
+
+    def _norm(height: int, width: int) -> np.ndarray:
+        width_denom = 1e-14 if width == 1 else width - 1.0
+        height_denom = 1e-14 if height == 1 else height - 1.0
+        return np.array(
+            [
+                [2.0 / width_denom, 0.0, -1.0],
+                [0.0, 2.0 / height_denom, -1.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+
+    m3 = np.eye(3, dtype=np.float64)
+    m3[0:2, :] = np.asarray(matrix_2x3, dtype=np.float64)[0:2, :]
+    dst_norm_from_src_norm = (
+        _norm(dst_h, dst_w) @ m3 @ np.linalg.inv(_norm(src_h, src_w))
+    )
+    theta = np.linalg.inv(dst_norm_from_src_norm)[0:2, :]
+    theta_t = torch.from_numpy(np.ascontiguousarray(theta)).to(
+        device=src.device, dtype=src.dtype
+    )
+    grid = F.affine_grid(
+        theta_t.unsqueeze(0),
+        [src.shape[0], src.shape[1], dst_h, dst_w],
+        align_corners=align_corners,
+    )
+    return F.grid_sample(
+        src, grid, align_corners=align_corners, mode=mode, padding_mode=padding_mode
+    )
+
+
+def affine_paste_roi(
+    images: list[torch.Tensor],
+    modes: list[str],
+    angle: float,
+    translate: tuple[float, float],
+    scale: float,
+    canvas_hw: tuple[int, int],
+    roi: tuple[int, int, int, int],
+) -> Optional[list[torch.Tensor]]:
+    """Affine-warp CHW float patches straight into a region of a larger canvas.
+
+    Same result as zero-padding each patch to ``canvas_hw``, calling
+    ``v2.functional.affine(..., shear=0, center=(0, 0))`` and cropping
+    ``[top:bottom, left:right]``, but only the pixels of the region are computed
+    (and the sampling points are computed in float64, so they are exact).
+    ``modes`` are ``"bilinear"`` or ``"nearest"``. Returns ``None`` when the
+    inputs do not fit this fast path, so the caller can use the full warp.
+    """
+    top, bottom, left, right = roi
+    canvas_h, canvas_w = canvas_hw
+    if bottom <= top or right <= left or not images:
+        return None
+    first = images[0]
+    src_h, src_w = first.shape[-2:]
+    for image, mode in zip(images, modes):
+        if (
+            image.dim() != 3
+            or not torch.is_floating_point(image)
+            or image.dtype != first.dtype
+            or image.device != first.device
+            or image.shape[-2:] != first.shape[-2:]
+            or mode not in ("bilinear", "nearest")
+        ):
+            return None
+    if scale == 0 or top < 0 or left < 0 or bottom > canvas_h or right > canvas_w:
+        return None
+
+    # Inverse matrix exactly as torchvision builds it (no shear, centred coords).
+    center_x, center_y = -canvas_w * 0.5, -canvas_h * 0.5
+    rot = math.radians(float(angle))
+    m_a, m_b, m_c, m_d = math.cos(rot), -math.sin(rot), math.sin(rot), math.cos(rot)
+    tx, ty = float(translate[0]), float(translate[1])
+    matrix = [m_d / scale, -m_b / scale, 0.0, -m_c / scale, m_a / scale, 0.0]
+    matrix[2] += matrix[0] * (-center_x - tx) + matrix[1] * (-center_y - ty)
+    matrix[5] += matrix[3] * (-center_x - tx) + matrix[4] * (-center_y - ty)
+    matrix[2] += center_x
+    matrix[5] += center_y
+
+    # Sampling grid, with x/y in torchvision's centred pixel units. torchvision
+    # normalizes by the canvas; the re-normalization to the patch is folded in.
+    # Plain per-element arithmetic on purpose: a matmul here runs in TF32 when
+    # the app enables it, which moves the sampling points by a visible amount.
+    kx, ky = canvas_w / src_w, canvas_h / src_h
+    half_w, half_h = 0.5 * canvas_w, 0.5 * canvas_h
+    dtype, device = first.dtype, first.device
+    roi_h, roi_w = bottom - top, right - left
+    x_grid = torch.arange(left, right, dtype=torch.float64, device=device) - (
+        (canvas_w - 1.0) * 0.5
+    )
+    y_grid = (
+        torch.arange(top, bottom, dtype=torch.float64, device=device)
+        - ((canvas_h - 1.0) * 0.5)
+    ).unsqueeze(-1)
+    grid = torch.empty(1, roi_h, roi_w, 2, dtype=dtype, device=device)
+    grid[0, :, :, 0] = (
+        x_grid * (matrix[0] / half_w * kx)
+        + y_grid * (matrix[1] / half_w * kx)
+        + ((matrix[2] / half_w + 1.0) * kx - 1.0)
+    )
+    grid[0, :, :, 1] = (
+        x_grid * (matrix[3] / half_h * ky)
+        + y_grid * (matrix[4] / half_h * ky)
+        + ((matrix[5] / half_h + 1.0) * ky - 1.0)
+    )
+
+    out: list[Optional[torch.Tensor]] = [None] * len(images)
+    for mode in dict.fromkeys(modes):
+        idxs = [i for i, m in enumerate(modes) if m == mode]
+        stacked = (
+            images[idxs[0]]
+            if len(idxs) == 1
+            else torch.cat([images[i] for i in idxs], dim=0)
+        )
+        warped = F.grid_sample(
+            stacked.unsqueeze(0),
+            grid,
+            mode=mode,
+            padding_mode="zeros",
+            align_corners=False,
+        ).squeeze(0)
+        offset = 0
+        for i in idxs:
+            channels = images[i].shape[0]
+            out[i] = warped[offset : offset + channels]
+            offset += channels
+    return out  # type: ignore[return-value]
+
+
 def similarity_transform_from_correspondences(src: np.ndarray, dst: np.ndarray):
     """Similarity transform from point pairs (src → dst).
 
@@ -617,20 +763,29 @@ def warp_face_by_face_landmark_5(
 
     M, pose_index = estimate_norm(kpss, image_size, mode=mode)
 
-    M_tensor = torch.from_numpy(M).float().unsqueeze(0).to(img.device)
     img_b = img.unsqueeze(0) if img.dim() == 3 else img
 
     mode_kgm = (
         "nearest" if interpolation == v2.InterpolationMode.NEAREST else "bilinear"
     )
 
-    img_warped = kgm.warp_affine(
-        img_b.float(),
-        M_tensor,
-        dsize=(image_size, image_size),
-        mode=mode_kgm,
-        align_corners=True,
-    ).squeeze(0)
+    if img_b.shape[0] == 1:
+        img_warped = warp_affine_cpu_matrix(
+            img_b.float(),
+            M,
+            dsize=(image_size, image_size),
+            mode=mode_kgm,
+            align_corners=True,
+        ).squeeze(0)
+    else:
+        M_tensor = torch.from_numpy(M).float().unsqueeze(0).to(img.device)
+        img_warped = kgm.warp_affine(
+            img_b.float(),
+            M_tensor,
+            dsize=(image_size, image_size),
+            mode=mode_kgm,
+            align_corners=True,
+        ).squeeze(0)
 
     return img_warped.to(img.dtype), M
 

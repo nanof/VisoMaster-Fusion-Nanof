@@ -5984,24 +5984,32 @@ class FrameWorker(threading.Thread):
         Returns:
             Tuple ``(face_512, face_384, face_256, face_128)``, all CHW uint8 tensors.
         """
-        M_tensor = (
-            torch.from_numpy(cast(np.ndarray, tform.params)[0:2])
-            .float()
-            .unsqueeze(0)
-            .to(img.device)
-        )
-
         # Cast to float32 for Kornia's grid_sample compatibility on CUDA
         img_b = img.unsqueeze(0) if img.dim() == 3 else img
         img_b_float = img_b.float()
 
-        original_face_512 = kgm.warp_affine(
-            img_b_float,
-            M_tensor,
-            dsize=(512, 512),
-            mode=interp_mode,
-            align_corners=True,
-        ).squeeze(0)
+        if img_b_float.shape[0] == 1:
+            original_face_512 = faceutil.warp_affine_cpu_matrix(
+                img_b_float,
+                cast(np.ndarray, tform.params)[0:2],
+                dsize=(512, 512),
+                mode=interp_mode,
+                align_corners=True,
+            ).squeeze(0)
+        else:
+            M_tensor = (
+                torch.from_numpy(cast(np.ndarray, tform.params)[0:2])
+                .float()
+                .unsqueeze(0)
+                .to(img.device)
+            )
+            original_face_512 = kgm.warp_affine(
+                img_b_float,
+                M_tensor,
+                dsize=(512, 512),
+                mode=interp_mode,
+                align_corners=True,
+            ).squeeze(0)
 
         # Convert back to original dtype (uint8) before passing to torchvision resizers
         original_face_512 = original_face_512.to(img.dtype)
@@ -10902,42 +10910,63 @@ class FrameWorker(threading.Thread):
 
             pad_w = max(0, img.shape[2] - 512)
             pad_h = max(0, img.shape[1] - 512)
-            swap = v2.functional.pad(swap, (0, 0, pad_w, pad_h))
             assert self.interpolation_Untransform is not None
-            swap = v2.functional.affine(
-                swap,
+            # Warp only the face region of the frame; the full-frame warp below
+            # is the reference path for inputs the fast one does not take.
+            _untransform_mode = (
+                "bilinear"
+                if self.interpolation_Untransform == v2.InterpolationMode.BILINEAR
+                else "nearest"
+                if self.interpolation_Untransform == v2.InterpolationMode.NEAREST
+                else ""
+            )
+            _roi_warped = faceutil.affine_paste_roi(
+                [swap[0:3], swap_opaque[0:3], swap_mask[0:1]],
+                [_untransform_mode, _untransform_mode, "bilinear"],
                 tform_paste.rotation * 57.2958,
                 (tform_paste.translation[0], tform_paste.translation[1]),
                 tform_paste.scale,
-                0,
-                interpolation=self.interpolation_Untransform,
-                center=(0, 0),
+                (swap.shape[-2] + pad_h, swap.shape[-1] + pad_w),
+                (top, bottom, left, right),
             )
-            swap = swap[0:3, top:bottom, left:right]
+            if _roi_warped is not None:
+                swap, swap_opaque, swap_mask = _roi_warped
+            else:
+                swap = v2.functional.pad(swap, (0, 0, pad_w, pad_h))
+                swap = v2.functional.affine(
+                    swap,
+                    tform_paste.rotation * 57.2958,
+                    (tform_paste.translation[0], tform_paste.translation[1]),
+                    tform_paste.scale,
+                    0,
+                    interpolation=self.interpolation_Untransform,
+                    center=(0, 0),
+                )
+                swap = swap[0:3, top:bottom, left:right]
 
-            swap_opaque = v2.functional.pad(swap_opaque, (0, 0, pad_w, pad_h))
-            swap_opaque = v2.functional.affine(
-                swap_opaque,
-                tform_paste.rotation * 57.2958,
-                (tform_paste.translation[0], tform_paste.translation[1]),
-                tform_paste.scale,
-                0,
-                interpolation=self.interpolation_Untransform,
-                center=(0, 0),
-            )
-            swap_opaque = swap_opaque[0:3, top:bottom, left:right]
+                swap_opaque = v2.functional.pad(swap_opaque, (0, 0, pad_w, pad_h))
+                swap_opaque = v2.functional.affine(
+                    swap_opaque,
+                    tform_paste.rotation * 57.2958,
+                    (tform_paste.translation[0], tform_paste.translation[1]),
+                    tform_paste.scale,
+                    0,
+                    interpolation=self.interpolation_Untransform,
+                    center=(0, 0),
+                )
+                swap_opaque = swap_opaque[0:3, top:bottom, left:right]
 
-            swap_mask = v2.functional.pad(swap_mask, (0, 0, pad_w, pad_h))
-            swap_mask = v2.functional.affine(
-                swap_mask,
-                tform_paste.rotation * 57.2958,
-                (tform_paste.translation[0], tform_paste.translation[1]),
-                tform_paste.scale,
-                0,
-                interpolation=v2.InterpolationMode.BILINEAR,
-                center=(0, 0),
-            )
-            swap_mask = swap_mask[0:1, top:bottom, left:right]
+                swap_mask = v2.functional.pad(swap_mask, (0, 0, pad_w, pad_h))
+                swap_mask = v2.functional.affine(
+                    swap_mask,
+                    tform_paste.rotation * 57.2958,
+                    (tform_paste.translation[0], tform_paste.translation[1]),
+                    tform_paste.scale,
+                    0,
+                    interpolation=v2.InterpolationMode.BILINEAR,
+                    center=(0, 0),
+                )
+                swap_mask = swap_mask[0:1, top:bottom, left:right]
             swap_mask_minus = swap_mask.clone()
             swap_mask_minus = torch.sub(1, swap_mask)
 
@@ -11035,7 +11064,13 @@ class FrameWorker(threading.Thread):
                 )
                 raise _GatherPrePrimaryRestorer()
             infer_key = self._restorer_infer_cache_key(parameters, control, _rt1)
-            swap_fp = self._restorer_infer_swap_fingerprint(swap)
+            # The cache below only serves a single edited frame; during playback
+            # the fingerprint would cost nine blocking GPU read-backs per face.
+            swap_fp = (
+                self._restorer_infer_swap_fingerprint(swap)
+                if self.is_single_frame
+                else ()
+            )
             cached_restorecalc = self._try_reuse_cached_primary_restorer_output(
                 infer_key=infer_key,
                 face_bucket_id=face_restorer_param_bucket_id,
