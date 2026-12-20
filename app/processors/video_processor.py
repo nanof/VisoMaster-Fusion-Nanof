@@ -196,6 +196,8 @@ _ISSUE_SCAN_CONTROL_ALLOWLIST = frozenset(
     }
 )
 
+# Preview refresh interval while recording; every frame is still written to the file.
+EXPORT_PREVIEW_INTERVAL_SEC = 0.1
 TAIL_TOLERANCE = 30  # BUG-07: 10 was too tight — codec trailing B-frames can cause read
 # failures in the last ~10 frames on H.264/H.265 content, dropping valid end frames.
 MAX_CONSECUTIVE_ERRORS = (
@@ -465,6 +467,7 @@ class VideoProcessor(QObject):
         self.heartbeat_frame_counter: int = 0  # Counter for heartbeat signal
 
         # --- Performance Timing ---
+        self._last_export_preview_paint = 0.0
         self.start_time = 0.0
         self.end_time = 0.0
         self.playback_display_start_time = (
@@ -3792,6 +3795,28 @@ class VideoProcessor(QObject):
             return int(min(ready_frames))
         return expected
 
+    def _skip_export_preview_paint(self, frame_number: int) -> bool:
+        """True when this recorded frame should not be painted in the preview.
+
+        Painting every frame holds the GIL in the GUI thread and slows down detection
+        and the workers, so exports refresh the preview at a fixed rate. The last
+        frame is always painted.
+        """
+        if not (self.recording or self.is_processing_segments):
+            return False
+        last_frame = (
+            self.current_segment_end_frame
+            if self.is_processing_segments
+            else self.max_frame_number
+        )
+        now = time.perf_counter()
+        if (
+            last_frame is None or frame_number < last_frame
+        ) and now - self._last_export_preview_paint < EXPORT_PREVIEW_INTERVAL_SEC:
+            return True
+        self._last_export_preview_paint = now
+        return False
+
     def display_next_frame(self):
         """
         The core metronome loop.
@@ -4210,6 +4235,9 @@ class VideoProcessor(QObject):
                 _ui_timeline_fn,
                 gpu_blend=gpu_blend_for_view,
             )
+        elif self._skip_export_preview_paint(frame_number_to_display):
+            # Not painted, but the on-screen FPS must still count it.
+            graphics_view_actions.record_preview_frame_tick(self.main_window)
         else:
             use_gl_upscale = (
                 self.file_type == "video"
