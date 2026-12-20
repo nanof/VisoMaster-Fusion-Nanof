@@ -1,0 +1,130 @@
+"""Recordings keep every video frame even when the source audio ends early."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from collections import defaultdict
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from app.processors import video_processor as vp_module
+from app.processors.video_processor import VideoProcessor
+
+FPS = 30.0
+
+needs_ffmpeg = pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
+    reason="ffmpeg is not installed",
+)
+
+
+def _ffmpeg(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
+
+
+def _make_media(path, video_frames, audio_sec):
+    _ffmpeg(
+        *("-f", "lavfi", "-i", f"testsrc2=s=64x64:r={FPS:g}"),
+        *("-f", "lavfi", "-i", "sine=440"),
+        *("-map", "0:v", "-map", "1:a", "-frames:v", video_frames),
+        *("-c:v", "mpeg4", "-c:a", "aac", "-af", f"atrim=0:{audio_sec}", path),
+    )
+    return path
+
+
+def _probe(path, stream, entry):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-select_streams", stream]
+        + ["-show_entries", f"stream={entry}", "-of", "csv=p=0", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return float(out.stdout.strip().strip(","))
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("audio_sec", [0.5, 1.9, 2.0, 5.0])
+def test_mux_keeps_every_frame_and_matches_the_audio_length(tmp_path, audio_sec):
+    video = _make_media(tmp_path / "video.mp4", 60, 2.0)
+    source = _make_media(tmp_path / "source.mp4", 60, audio_sec)
+    out = tmp_path / "out.mp4"
+
+    _ffmpeg(
+        *("-i", video, "-i", source, "-map", "0:v:0", "-map", "1:a:0?"),
+        *("-c:v", "copy", "-c:a", "aac"),
+        *VideoProcessor._pad_audio_to_video_args(60 / FPS),
+        out,
+    )
+
+    assert _probe(out, "v", "nb_read_frames") == 60
+    assert _probe(out, "a", "duration") == pytest.approx(2.0, abs=0.05)
+
+
+def _segment_processor(tmp_path):
+    media = tmp_path / "input.mp4"
+    media.write_bytes(b"media")
+    return SimpleNamespace(
+        main_window=SimpleNamespace(
+            control=defaultdict(
+                lambda: "0",
+                FrameEnhancerEnableToggle=False,
+                FrameEnhancerDownToggle=False,
+                HDREncodeToggle=False,
+            )
+        ),
+        file_type="video",
+        media_path=str(media),
+        fps=FPS,
+        current_frame=np.zeros((64, 64, 3), dtype=np.uint8),
+        is_processing_segments=True,
+        current_segment_index=0,
+        segments_to_process=[(30, 89)],
+        _get_adaptive_recording_quality=lambda *a, **k: 18,
+    )
+
+
+def test_segment_requests_the_audio_of_its_last_frame(tmp_path, monkeypatch):
+    commands = []
+    monkeypatch.setattr(
+        vp_module.subprocess, "Popen", lambda args, **k: commands.append(args)
+    )
+    vp = _segment_processor(tmp_path)
+
+    assert VideoProcessor.create_ffmpeg_subprocess(vp, str(tmp_path / "segment.mp4"))
+
+    args = commands[0]
+    assert float(args[args.index("-ss") + 1]) == pytest.approx(1.0)
+    assert float(args[args.index("-to") + 1]) == pytest.approx(3.0)
+    assert args[args.index("-af") + 1] == "apad=whole_dur=2.000000"
+    assert args.count("-af") == 1
+
+
+@needs_ffmpeg
+def test_segment_audio_rebuild_keeps_every_frame(tmp_path):
+    segment = _make_media(tmp_path / "segment_000.mp4", 58, 2.0)
+    rebuilt = tmp_path / "rebuilt.m4a"
+    _ffmpeg("-f", "lavfi", "-i", "sine=440:d=1", "-c:a", "aac", rebuilt)
+    vp = SimpleNamespace(
+        total_skipped_frames=2,
+        manual_dropped_skip_count=2,
+        read_error_skip_count=0,
+        temp_segment_files=[str(segment)],
+        segment_temp_dir=str(tmp_path),
+        current_segment_index=0,
+        segments_to_process=[(0, 59)],
+        last_displayed_frame=59,
+        frames_written=58,
+        fps=FPS,
+        _identify_frame_segments=lambda end: [(0, 9), (12, end)],
+        _extract_audio_segments=lambda *a, **k: (True, ["a.m4a"]),
+        _concatenate_audio_segments=lambda *a, **k: str(rebuilt),
+    )
+
+    VideoProcessor._rebuild_segment_audio_if_needed(vp, 1)
+
+    assert _probe(segment, "v", "nb_read_frames") == 58
+    assert _probe(segment, "a", "duration") == pytest.approx(58 / FPS, abs=0.05)

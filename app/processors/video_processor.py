@@ -6555,6 +6555,15 @@ class VideoProcessor(QObject):
         )
         return adapted_quality
 
+    @staticmethod
+    def _pad_audio_to_video_args(duration_sec: float) -> list[str]:
+        """FFmpeg output args that keep every video frame when muxing source audio.
+
+        ``-shortest`` alone cuts the video where the audio ends, so the audio is first
+        padded with silence up to the video duration. Needs an audio encoder (not copy).
+        """
+        return ["-af", f"apad=whole_dur={max(0.0, duration_sec):.6f}", "-shortest"]
+
     def create_ffmpeg_subprocess(self, output_filename: str):
         """
         Creates the FFmpeg subprocess for recording.
@@ -6593,7 +6602,8 @@ class VideoProcessor(QObject):
                 self.current_segment_index
             ]
             start_time_sec = start_frame / self.fps
-            end_time_sec = end_frame / self.fps
+            # end_frame is included, so its audio lasts until the next frame starts.
+            end_time_sec = (end_frame + 1) / self.fps
 
         # 2. Frame Dimensions
         frame_height, frame_width, _ = self.current_frame.shape
@@ -6808,7 +6818,9 @@ class VideoProcessor(QObject):
                     "1:a:0?",  # Map audio from media_path (if exists)
                     "-c:a",
                     "aac",
-                    "-shortest",
+                    *VideoProcessor._pad_audio_to_video_args(
+                        end_time_sec - start_time_sec
+                    ),
                 ]
             )
 
@@ -8459,12 +8471,16 @@ class VideoProcessor(QObject):
                 "-c:v",
                 "copy",
                 "-c:a",
-                "copy",
+                "aac",
+                "-b:a",
+                "192k",
                 "-map",
                 "0:v:0",
                 "-map",
                 "1:a:0",
-                "-shortest",
+                *VideoProcessor._pad_audio_to_video_args(
+                    self.frames_written / self.fps
+                ),
                 "-y",
                 remuxed_segment_path,
             ]
@@ -8712,12 +8728,16 @@ class VideoProcessor(QObject):
                             "-c:v",
                             "copy",
                             "-c:a",
-                            "copy",
+                            "aac",
+                            "-b:a",
+                            "192k",
                             "-map",
                             "0:v:0",
                             "-map",
                             "1:a:0",
-                            "-shortest",
+                            *VideoProcessor._pad_audio_to_video_args(
+                                self.play_end_time - self.play_start_time
+                            ),
                             final_file_path,
                         ]
                     else:
@@ -8742,7 +8762,9 @@ class VideoProcessor(QObject):
                             "0:v:0",
                             "-map",
                             "1:a:0?",
-                            "-shortest",
+                            *VideoProcessor._pad_audio_to_video_args(
+                                self.play_end_time - self.play_start_time
+                            ),
                             # REMOVED: "-af", "aresample=async=1000" (Breaks CFR sync and incompatible with -c:a copy)
                             final_file_path,
                         ]

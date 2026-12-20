@@ -406,6 +406,9 @@ def test_finalize_default_style_recording_uses_rebuilt_audio_when_frames_skipped
     assert str(rebuilt_audio) in final_mux_call
     assert str(temp_file) in final_mux_call
     assert "-ss" not in final_mux_call
+    # 30 written frames at 30 fps: the audio is padded so no frame is cut.
+    assert "apad=whole_dur=1.000000" in final_mux_call
+    assert final_mux_call[final_mux_call.index("-c:a") + 1] == "aac"
     assert dummy.temp_file == ""
 
 
