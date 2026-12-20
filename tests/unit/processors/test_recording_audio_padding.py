@@ -128,3 +128,21 @@ def test_segment_audio_rebuild_keeps_every_frame(tmp_path):
 
     assert _probe(segment, "v", "nb_read_frames") == 58
     assert _probe(segment, "a", "duration") == pytest.approx(58 / FPS, abs=0.05)
+
+
+@needs_ffmpeg
+def test_skipped_frame_after_the_audio_end_keeps_the_audio(tmp_path):
+    source = _make_media(tmp_path / "source.mp4", 60, 1.0)
+    vp = SimpleNamespace(fps=FPS, recording_source_fps=FPS, media_path=str(source))
+    vp._validate_audio_file = lambda path: VideoProcessor._validate_audio_file(vp, path)
+
+    # Frame 45 was skipped and the audio ends at frame 30.
+    ok, files = VideoProcessor._extract_audio_segments(
+        vp, [(0, 44), (46, 59)], str(tmp_path)
+    )
+
+    assert ok
+    assert [_probe(path, "a", "duration") for path in files] == [
+        pytest.approx(45 / FPS, abs=0.05),
+        pytest.approx(14 / FPS, abs=0.05),
+    ]

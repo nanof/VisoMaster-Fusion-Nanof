@@ -230,12 +230,18 @@ def test_extract_audio_segments_always_normalizes_to_containerized_aac(
 
     assert first_call[-1].endswith(".m4a")
     assert first_call[first_call.index("-c:a") + 1] == "aac"
-    assert first_call[first_call.index("-af") + 1] == "aresample=async=1:first_pts=0"
+    assert (
+        first_call[first_call.index("-af") + 1]
+        == "aresample=async=1:first_pts=0,apad=whole_dur=1.000000"
+    )
     assert first_call[first_call.index("-map") + 1] == "0:a:0?"
 
     assert retry_call[-1].endswith(".m4a")
     assert retry_call[retry_call.index("-c:a") + 1] == "aac"
-    assert retry_call[retry_call.index("-af") + 1] == "aresample=async=1:first_pts=0"
+    assert (
+        retry_call[retry_call.index("-af") + 1]
+        == "aresample=async=1:first_pts=0,apad=whole_dur=1.000000"
+    )
 
 
 def test_extract_audio_segments_returns_failure_after_double_validation_failure(

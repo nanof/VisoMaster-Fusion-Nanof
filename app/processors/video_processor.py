@@ -7813,6 +7813,13 @@ class VideoProcessor(QObject):
             audio_file = os.path.join(temp_audio_dir, f"audio_segment_{idx:04d}.m4a")
             audio_files.append(audio_file)
 
+            # Pad with silence so ranges past the end of a short audio track still
+            # produce a valid file. FFmpeg trims to -ss/-to after the filters, so the
+            # padding is measured from the start of the media.
+            audio_filter = (
+                f"aresample=async=1:first_pts=0,apad=whole_dur={end_time:.6f}"
+            )
+
             # Always normalize skipped-frame rebuild audio to AAC-in-M4A.
             # This keeps the concat/remux path codec-agnostic for any source
             # audio format that FFmpeg can decode from the input media.
@@ -7834,7 +7841,7 @@ class VideoProcessor(QObject):
                 "-map",
                 "0:a:0?",
                 "-af",
-                "aresample=async=1:first_pts=0",
+                audio_filter,
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -7872,7 +7879,7 @@ class VideoProcessor(QObject):
                         "-map",
                         "0:a:0?",
                         "-af",
-                        "aresample=async=1:first_pts=0",
+                        audio_filter,
                         "-c:a",
                         "aac",
                         "-b:a",
