@@ -130,6 +130,18 @@ def _timeline_fps(main_window: "MainWindow") -> float:
     return fps if fps > 0 else 30.0
 
 
+def timeline_last_frame(main_window: "MainWindow") -> int:
+    """Last frame on the seek timeline, which always uses source frames.
+
+    While an FPS cap is active ``max_frame_number`` counts capped output frames, so
+    using it for a seek lands too early in the video.
+    """
+    vp = main_window.video_processor
+    if getattr(vp, "_used_ffmpeg_cap", False):
+        return int(main_window.videoSeekSlider.maximum())
+    return int(vp.max_frame_number)
+
+
 def update_video_time_line_edit(
     main_window: "MainWindow", current_frame_number: int | None = None
 ):
@@ -1536,8 +1548,7 @@ def advance_video_slider_by_n_frames(main_window: "MainWindow", n=None):
 
         current_position = int(main_window.videoSeekSlider.value())
         new_position = current_position + n
-        if new_position > video_processor.max_frame_number:
-            new_position = video_processor.max_frame_number
+        new_position = min(new_position, timeline_last_frame(main_window))
 
         # --- CONTEXT-AWARE NAVIGATION (STEPPING) ---
         is_compare_active = getattr(main_window, "view_face_compare_enabled", False)
@@ -1613,12 +1624,25 @@ def rewind_video_slider_by_n_frames(main_window: "MainWindow", n=None):
         )
 
 
-def resume_playback_after_seek_if_applicable(main_window: "MainWindow") -> None:
+def is_preview_playing(main_window: "MainWindow") -> bool:
+    """True while a video plays in the preview (not while recording)."""
+    vp = main_window.video_processor
+    return bool(
+        vp.file_type == "video"
+        and vp.processing
+        and not vp.recording
+        and not getattr(vp, "is_processing_segments", False)
+    )
+
+
+def resume_playback_after_seek_if_applicable(main_window: "MainWindow") -> bool:
     """
     Restart playback after a seek when a caller marked that playback should resume.
 
     Callers set `_resume_playback_after_seek_pending` (or `_seek_gesture_had_playback`
-    for drag seeks) before invoking this. No-op when neither flag is set.
+    for mouse seeks) before invoking this. No-op when neither flag is set.
+
+    Returns True when playback was restarted.
     """
     gesture = getattr(main_window, "_seek_gesture_had_playback", False)
     pending = getattr(main_window, "_resume_playback_after_seek_pending", False)
@@ -1626,18 +1650,26 @@ def resume_playback_after_seek_if_applicable(main_window: "MainWindow") -> None:
     main_window._seek_gesture_had_playback = False
     main_window._resume_playback_after_seek_pending = False
     if not should_resume:
-        return
+        return False
     vp = main_window.video_processor
     if vp.file_type != "video" or vp.processing:
-        return
+        return False
     if not vp.media_capture or not vp.media_capture.isOpened():
-        return
+        return False
     if vp.current_frame_number >= vp.max_frame_number:
-        return
+        if not main_window.control.get("VideoPlaybackLoopToggle", False):
+            return False
+        # Seeking past the end while looping continues from the beginning.
+        main_window.videoSeekSlider.blockSignals(True)
+        main_window.videoSeekSlider.setValue(0)
+        main_window.videoSeekSlider.blockSignals(False)
+        vp.current_frame_number = 0
+        vp.next_frame_to_display = 0
     main_window.buttonMediaPlay.blockSignals(True)
     main_window.buttonMediaPlay.setChecked(True)
     main_window.buttonMediaPlay.blockSignals(False)
     play_video(main_window, True)
+    return bool(vp.processing)
 
 
 def seek_video_by_seconds(main_window: "MainWindow", seconds: float) -> None:
@@ -1651,12 +1683,7 @@ def seek_video_by_seconds(main_window: "MainWindow", seconds: float) -> None:
         return
 
     frames = max(1, int(round(abs(float(seconds)) * _timeline_fps(main_window))))
-    should_resume = (
-        video_processor.file_type == "video"
-        and video_processor.processing
-        and not video_processor.recording
-        and not getattr(video_processor, "is_processing_segments", False)
-    )
+    should_resume = is_preview_playing(main_window)
 
     if seconds >= 0:
         advance_video_slider_by_n_frames(main_window, n=frames)
@@ -2419,6 +2446,10 @@ def on_change_video_seek_slider(main_window: "MainWindow", new_position=0):
     was_processing = video_processor.stop_processing(defer_gpu_gc=True)
     if was_processing:
         print("[WARN] Processing in progress. Stopping current processing.")
+        # The stop moves the slider back to the last played frame; keep the target.
+        main_window.videoSeekSlider.blockSignals(True)
+        main_window.videoSeekSlider.setValue(new_position)
+        main_window.videoSeekSlider.blockSignals(False)
 
     video_processor.current_frame_number = new_position
     video_processor.next_frame_to_display = new_position
@@ -2692,10 +2723,24 @@ def on_slider_released(main_window: "MainWindow"):
 
     video_processor = main_window.video_processor
     if video_processor.media_capture:
+        if getattr(main_window, "_seek_gesture_had_playback", False):
+            # Clicking the current position changes no value, so nothing stopped yet.
+            if video_processor.processing:
+                video_processor.stop_processing(defer_gpu_gc=True)
+                main_window.videoSeekSlider.blockSignals(True)
+                main_window.videoSeekSlider.setValue(new_position)
+                main_window.videoSeekSlider.blockSignals(False)
+                video_processor.current_frame_number = new_position
+                video_processor.next_frame_to_display = new_position
+
         # Execute post seek (Markers, Autoswap)
         # Run post-seek actions ONCE on slider release to apply
         # the parameters for the final frame position.
         run_post_seek_actions(main_window, new_position)
+
+        # The video was playing when the mouse went down: keep playing from here.
+        if resume_playback_after_seek_if_applicable(main_window):
+            return
 
         # This is the heavy processing call that runs the AI models (swap, etc.)
         # It will now use the correct faces and parameters from the functions above.

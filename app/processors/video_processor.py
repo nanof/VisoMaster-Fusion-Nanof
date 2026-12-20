@@ -3707,7 +3707,14 @@ class VideoProcessor(QObject):
         except (TypeError, ValueError):
             fn = int(self.next_frame_to_display)
         try:
-            max_fn = int(self.max_frame_number)
+            # The slider counts source frames; with an FPS cap max_frame_number counts
+            # capped output frames, and clamping to it would start the clock too early
+            # and freeze the preview until it caught up.
+            max_fn = int(
+                self.main_window.videoSeekSlider.maximum()
+                if self._used_ffmpeg_cap
+                else self.max_frame_number
+            )
         except (TypeError, ValueError):
             max_fn = fn
         if max_fn < 0:
@@ -3876,6 +3883,11 @@ class VideoProcessor(QObject):
                 # end-of-media stop can clean up off the GUI thread.
                 self.stop_processing(block=bool(is_playback_loop_enabled))
                 if is_playback_loop_enabled:
+                    # The stop leaves the slider where playback started, which is not
+                    # the beginning when Play was pressed midway.
+                    self.main_window.videoSeekSlider.blockSignals(True)
+                    self.main_window.videoSeekSlider.setValue(0)
+                    self.main_window.videoSeekSlider.blockSignals(False)
                     self.process_video()
                 return
 

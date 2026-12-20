@@ -4,7 +4,12 @@ from typing import TYPE_CHECKING
 from PySide6 import QtWidgets, QtCore, QtGui
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.miscellaneous import get_video_rotation
-from app.ui.widgets.actions.video_control_actions import _get_marker_data_for_position
+from app.ui.widgets.actions.video_control_actions import (
+    _get_marker_data_for_position,
+    _timeline_fps,
+    is_preview_playing,
+    timeline_last_frame,
+)
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -68,9 +73,17 @@ class TimelineSeekSlider(QtWidgets.QSlider):
             return
         self._unlatch_if_button_up(warn=True)
 
+    def remember_playback_before_seek(self) -> None:
+        """Call before a mouse seek moves the handle, because that stops playback."""
+        if self.main_window is not None:
+            self.main_window._seek_gesture_had_playback = is_preview_playing(
+                self.main_window
+            )
+
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             self._vm_seek_mouse_down = True
+            self.remember_playback_before_seek()
         super().mousePressEvent(event)
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             if self._button_physically_up():
@@ -579,10 +592,11 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         # 1. Calculate ALL global intervals for the current zoom level
         # We need this to know where to draw placeholders across the entire widget
         all_intervals = []
+        last_frame = timeline_last_frame(self.main_window)
         for i in range(total_thumbnails):
             x_pos = i * self.thumbnail_width
-            frame_num = int((x_pos / max(1, self.width())) * vp.max_frame_number)
-            all_intervals.append(min(frame_num, vp.max_frame_number))
+            frame_num = int((x_pos / max(1, self.width())) * last_frame)
+            all_intervals.append(min(frame_num, last_frame))
 
         self.expected_intervals = all_intervals
 
@@ -657,6 +671,7 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
             # Left-click: Jump to this position and start scrubbing
             slider = getattr(self.main_window, "videoSeekSlider", None)
             if slider:
+                slider.remember_playback_before_seek()
                 slider.setSliderDown(True)  # Tell the app we are "dragging"
             self._seek_to_mouse_pos(event.pos().x())
 
@@ -693,9 +708,9 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             slider = getattr(self.main_window, "videoSeekSlider", None)
             if slider:
-                slider.setSliderDown(False)  # We stopped dragging
-                # Emit the released signal so the final AI processing runs
-                slider.sliderReleased.emit()
+                # Emits sliderReleased, which runs the final AI processing or resumes
+                # playback. A second emit would stop the playback just resumed.
+                slider.setSliderDown(False)
 
     def _seek_to_mouse_pos(self, x_pos: int):
         """Convert the mouse X coordinate into a video frame and update the slider."""
@@ -710,8 +725,9 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         x_pos = max(0, min(x_pos, self.width()))
 
         # Use the exact same math we used to draw the thumbnails to find the frame
-        frame_num = int((x_pos / max(1, self.width())) * vp.max_frame_number)
-        frame_num = min(frame_num, vp.max_frame_number)
+        last_frame = timeline_last_frame(self.main_window)
+        frame_num = int((x_pos / max(1, self.width())) * last_frame)
+        frame_num = min(frame_num, last_frame)
 
         # Update the slider! This instantly triggers on_change_video_seek_slider
         # which safely handles OpenCV extraction, UI updates, and previewing.
@@ -728,7 +744,7 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
 
         # Safely get the video's FPS to calculate timestamps
         vp = self.main_window.video_processor if self.main_window else None
-        fps = float(getattr(vp, "fps", 0.0) or 0.0) if vp else 0.0
+        fps = _timeline_fps(self.main_window) if vp else 0.0
 
         # Setup a small, legible font for the timestamps
         font = painter.font()

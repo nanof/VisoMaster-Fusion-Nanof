@@ -46,13 +46,18 @@ class videoSeekSliderLineEditEventFilter(QtCore.QObject):
                     new_value = str(self.main_window.videoSeekSlider.value())
                 else:
                     new_value = int(new_value)
-                    max_frame_number = self.main_window.video_processor.max_frame_number
+                    max_frame_number = video_control_actions.timeline_last_frame(
+                        self.main_window
+                    )
                     # If the value entered by user if greater than the max no of frames in the video, set the new value to the max_frame_number
                     if new_value > max_frame_number:
                         new_value = max_frame_number
                 # Update values of line edit and slider
                 line_edit.setText(str(new_value))
-                self.main_window.videoSeekSlider.setValue(new_value)
+                self.main_window._resume_playback_after_seek_pending = (
+                    video_control_actions.is_preview_playing(self.main_window)
+                )
+                self.main_window.videoSeekSlider.setValue(int(new_value))
                 self.main_window.video_processor.process_current_frame()  # Process the current frame
                 video_control_actions.resume_playback_after_seek_if_applicable(
                     self.main_window
