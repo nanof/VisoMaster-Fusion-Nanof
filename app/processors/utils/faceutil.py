@@ -2890,312 +2890,86 @@ def jpegBlur(img: torch.Tensor, q: int) -> torch.Tensor:
     return out_chw.to(device=device, dtype=torch.float32)
 
 
-def histogram_matching(source_image, target_image, diffslider):
-    # Determine the device (CPU or GPU)
-    device = source_image.device
+def _smoothed_cdf(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Smoothed, non-decreasing 256-bin CDF per channel of ``values`` ([C, N] in 0..1)."""
+    bins = (values * 256.0).long().clamp_(0, 255)
+    hist = torch.zeros(values.shape[0], 256, device=values.device)
+    hist = hist.scatter_add_(1, bins, weights) + 1e-6
+    cdf = torch.cumsum(hist / hist.sum(1, keepdim=True), dim=1).cummax(1)[0]
+    padded = torch.nn.functional.pad(cdf, (1, 1))
+    return (0.5 * (padded[:, :-2] + padded[:, 2:])).cummax(1)[0]
 
-    # Convert images to float tensors in range [0, 1], shape (C, H, W)
-    source_image_t = source_image.float().to(device) / 255.0
-    target_image_t = target_image.float().to(device) / 255.0
+
+def _match_histograms(
+    source_image: torch.Tensor,
+    target_image: torch.Tensor,
+    diffslider: float,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Match ``target_image`` to the per-channel histograms of ``source_image`` (0..255 CHW).
+
+    All channels run together and nothing is read back to the CPU: boolean indexing,
+    NaN filtering and asserts forced a GPU sync per channel and dominated the cost.
+    """
+    source = source_image.float() / 255.0
+    target = target_image.float() / 255.0
 
     # Exclude pure-black padding independently so asymmetric pads do not skew CDFs.
-    s_valid = source_image_t.sum(dim=0) > 0.01
-    t_valid = target_image_t.sum(dim=0) > 0.01
+    source_valid = source.sum(dim=0) > 0.01
+    target_valid = target.sum(dim=0) > 0.01
+    if mask is not None:
+        mask = mask.bool()
+        if mask.dim() == 3 and mask.size(0) == 1:
+            mask = mask.squeeze(0)
+        source_valid = source_valid & mask
+        target_valid = target_valid & mask
+    # Without reference or target pixels there is nothing to match.
+    target_valid = target_valid & source_valid.any()
 
-    matched_target_image_t = target_image_t.clone()
-    # Create bin edges for histograms
-    bin_edges = torch.linspace(
-        0.0, 1.0, steps=257, device=device
-    )  # 257 edges for 256 bins
+    def flat(image: torch.Tensor, valid: torch.Tensor):
+        weights = (torch.isfinite(image) & valid).float().flatten(1)
+        values = torch.nan_to_num(image, nan=0.0, posinf=1.0, neginf=0.0)
+        return values.clamp(0.0, 1.0).flatten(1), weights
 
-    for channel in range(3):
-        source_channel = source_image_t[channel, :, :]
-        target_channel = target_image_t[channel, :, :]
+    target_values, target_weights = flat(target, target_valid)
+    source_values, source_weights = flat(source, source_valid)
+    source_cdf = _smoothed_cdf(source_values, source_weights)
+    target_cdf = _smoothed_cdf(target_values, target_weights)
 
-        # Flatten values from non-padding pixels only
-        source_values = source_channel[s_valid].flatten()
-        target_values = target_channel[t_valid].flatten()
+    # Target value -> CDF. Bins are uniform, so the bin index is the value itself.
+    pos = target_values.clamp(max=255.0 / 256.0) * 256.0
+    idx = pos.long().clamp_(0, 254)
+    low = target_cdf.gather(1, idx)
+    level = low + (target_cdf.gather(1, idx + 1) - low) * (pos - idx)
+    level = torch.maximum(level, source_cdf[:, :1])
+    level = torch.minimum(level, source_cdf[:, -1:]).contiguous()
 
-        # Remove NaNs and Infs
-        source_values = source_values[~torch.isnan(source_values)]
-        source_values = source_values[~torch.isinf(source_values)]
-        target_values = target_values[~torch.isnan(target_values)]
-        target_values = target_values[~torch.isinf(target_values)]
+    # CDF -> source value (inverse lookup).
+    idx = (torch.searchsorted(source_cdf, level, right=True) - 1).clamp_(0, 254)
+    low = source_cdf.gather(1, idx)
+    step = source_cdf.gather(1, idx + 1) - low
+    step = torch.where(step == 0, 1e-6, step)
+    matched = (idx + (level - low) / step) / 256.0
 
-        # Check if values are empty
-        if source_values.numel() == 0 or target_values.numel() == 0:
-            print(
-                f"[WARN] No valid pixels for channel {channel}. Skipping histogram matching for this channel."
-            )
-            continue
+    # The CDF is flat outside the source range, so rounding there could throw a few
+    # pixels far beyond it (bright or dark specks).
+    used = source_weights > 0
+    source_min = torch.where(used, source_values, 1.0).amin(1, keepdim=True)
+    source_max = torch.where(used, source_values, 0.0).amax(1, keepdim=True)
+    matched = torch.minimum(torch.maximum(matched, source_min), source_max)
 
-        # Clamp values to [0, 1]
-        source_values = torch.clamp(source_values, 0.0, 1.0)
-        target_values = torch.clamp(target_values, 0.0, 1.0)
-
-        # Compute histograms
-        source_hist = torch.histc(source_values, bins=256, min=0.0, max=1.0)
-        target_hist = torch.histc(target_values, bins=256, min=0.0, max=1.0)
-
-        # Add epsilon to prevent zero division
-        source_hist += 1e-6
-        target_hist += 1e-6
-
-        # Compute PMFs
-        source_pmf = source_hist / source_hist.sum()
-        target_pmf = target_hist / target_hist.sum()
-
-        # Smooth PMFs slightly
-        kernel = torch.tensor([0.0, 1.0, 0.0], device=device)
-        source_pmf = torch.nn.functional.conv1d(
-            source_pmf[None, None], kernel[None, None], padding=1
-        ).squeeze()
-        target_pmf = torch.nn.functional.conv1d(
-            target_pmf[None, None], kernel[None, None], padding=1
-        ).squeeze()
-
-        # Compute CDFs
-        source_cdf = torch.cumsum(source_pmf, dim=0)
-        target_cdf = torch.cumsum(target_pmf, dim=0)
-
-        # Flatten the target channel for interpolation
-        source_cdf = torch.maximum(source_cdf, torch.cummax(source_cdf, dim=0)[0])
-        target_cdf = torch.maximum(target_cdf, torch.cummax(target_cdf, dim=0)[0])
-
-        # 🔁 OPTIONAL: Additional light smoothing on CDFs
-        kernel_cdf = torch.tensor([0.5, 0.0, 0.5], device=device)
-        source_cdf = torch.nn.functional.conv1d(
-            source_cdf[None, None], kernel_cdf[None, None], padding=1
-        ).squeeze()
-        target_cdf = torch.nn.functional.conv1d(
-            target_cdf[None, None], kernel_cdf[None, None], padding=1
-        ).squeeze()
-
-        # Re-enforce monotonicity again just in case
-        source_cdf = torch.maximum(source_cdf, torch.cummax(source_cdf, dim=0)[0])
-        target_cdf = torch.maximum(target_cdf, torch.cummax(target_cdf, dim=0)[0])
-
-        # Interpolate target pixel values to get their CDF values
-        target_channel_flat = target_channel.flatten()
-        interp_t_values = interp1d(
-            target_channel_flat, bin_edges[:-1], target_cdf, device=device
-        )
-
-        # Invert the source CDF to get matched pixel values
-        matched_channel_flat = interp1d_inverse(
-            interp_t_values, source_cdf, bin_edges[:-1], device=device
-        )
-
-        # Reshape back and clamp
-        matched_channel = matched_channel_flat.reshape(target_channel.shape)
-        matched_channel = torch.clamp(matched_channel, 0.0, 1.0)
-
-        # Preserve target padding pixels unchanged.
-        matched_channel = torch.where(t_valid, matched_channel, target_channel)
-
-        # Replace in matched image
-        matched_target_image_t[channel, :, :] = matched_channel
-
-    # Blend result
+    # Padding and unmasked pixels stay as they were.
+    matched = torch.where(target_valid, matched.view_as(target), target)
     alpha = diffslider / 100.0
-    final_image_t = (1 - alpha) * target_image_t + alpha * matched_target_image_t
+    return ((1 - alpha) * target + alpha * matched).mul(255.0).clamp(0.0, 255.0)
 
-    final_image_t = torch.clamp(final_image_t * 255.0, 0.0, 255.0)
-    final_image_tensor = final_image_t.to(device).float()
 
-    return final_image_tensor
+def histogram_matching(source_image, target_image, diffslider):
+    return _match_histograms(source_image, target_image, diffslider)
 
 
 def histogram_matching_withmask(source_image, target_image, mask, diffslider):
-    # Determine the device (CPU or GPU)
-    device = source_image.device
-
-    # Convert the mask explicitly to boolean for PyTorch indexing.
-    # Float tensors cannot be used to slice/index other tensors.
-    base_mask = mask.bool()
-
-    # Remove channel dimension from mask if present so shape becomes (H, W)
-    if base_mask.dim() == 3 and base_mask.size(0) == 1:
-        base_mask = base_mask.squeeze(0)
-
-    # Convert images to float tensors in range [0, 1], shape (C, H, W)
-    source_image_t = source_image.float().to(device) / 255.0  # (C, H, W)
-    target_image_t = target_image.float().to(device) / 255.0  # (C, H, W)
-
-    # Exclude pure-black padding independently on source and target.
-    s_valid = source_image_t.sum(dim=0) > 0.01
-    t_valid = target_image_t.sum(dim=0) > 0.01
-    s_mask_valid = base_mask & s_valid
-    t_mask_valid = base_mask & t_valid
-
-    if not s_mask_valid.any() or not t_mask_valid.any():
-        return target_image.float()
-
-    # Apply histogram matching only to the masked areas
-    matched_target_image_t = target_image_t.clone()
-
-    # Create bin edges for histograms
-    bin_edges = torch.linspace(
-        0.0, 1.0, steps=257, device=device
-    )  # 257 edges for 256 bins
-
-    for channel in range(3):
-        source_channel = source_image_t[channel, :, :]  # Shape: (H, W)
-        target_channel = target_image_t[channel, :, :]
-
-        # Extract masked values with independent padding filters
-        masked_source_values = source_channel[s_mask_valid]
-        masked_target_values = target_channel[t_mask_valid]
-
-        # Remove NaNs and Infs
-        masked_source_values = masked_source_values[~torch.isnan(masked_source_values)]
-        masked_source_values = masked_source_values[~torch.isinf(masked_source_values)]
-        masked_target_values = masked_target_values[~torch.isnan(masked_target_values)]
-        masked_target_values = masked_target_values[~torch.isinf(masked_target_values)]
-
-        # Ensure values are within [0.0, 1.0]
-        masked_source_values = torch.clamp(masked_source_values, 0.0, 1.0)
-        masked_target_values = torch.clamp(masked_target_values, 0.0, 1.0)
-
-        # Compute histograms
-        # for i in range(5):
-        source_hist = torch.histc(masked_source_values, bins=256, min=0.0, max=1.0)
-        target_hist = torch.histc(masked_target_values, bins=256, min=0.0, max=1.0)
-
-        # Add epsilon to histogram counts to prevent zeros
-        source_hist += 1e-6
-        target_hist += 1e-6
-
-        # Compute probability mass functions (PMFs)
-        source_hist_sum = source_hist.sum()
-        target_hist_sum = target_hist.sum()
-
-        source_pmf = source_hist / source_hist_sum
-        target_pmf = target_hist / target_hist_sum
-
-        # if smooth_strength1 != 0.5:
-        # 🔁 Smooth PMFs before computing CDFs
-        # Berechne Kernel-Werte dynamisch
-        # center_weight = 1.0 - smooth_strength1
-        # side_weight = smooth_strength1 / 2.0
-
-        # 🔁 OPTIONAL: Additional light smoothing on CDFs
-        kernel = torch.tensor([0.0, 1.0, 0.0], device=device)
-        source_pmf = torch.nn.functional.conv1d(
-            source_pmf[None, None], kernel[None, None], padding=1
-        ).squeeze()
-        target_pmf = torch.nn.functional.conv1d(
-            target_pmf[None, None], kernel[None, None], padding=1
-        ).squeeze()
-
-        # Compute CDFs from smoothed PMFs
-        source_cdf = torch.cumsum(source_pmf, dim=0)
-        target_cdf = torch.cumsum(target_pmf, dim=0)
-
-        # Make sure CDFs are strictly increasing
-        source_cdf = torch.maximum(source_cdf, torch.cummax(source_cdf, dim=0)[0])
-        target_cdf = torch.maximum(target_cdf, torch.cummax(target_cdf, dim=0)[0])
-
-        # if smooth_strength2 != 0.5:
-        # Berechne Kernel-Werte dynamisch
-        # center_weight = 1.0 - smooth_strength2
-        # side_weight = smooth_strength2 / 2.0
-
-        # 🔁 OPTIONAL: Additional light smoothing on CDFs
-        kernel_cdf = torch.tensor([0.5, 0.0, 0.5], device=device)
-        source_cdf = torch.nn.functional.conv1d(
-            source_cdf[None, None], kernel_cdf[None, None], padding=1
-        ).squeeze()
-        target_cdf = torch.nn.functional.conv1d(
-            target_cdf[None, None], kernel_cdf[None, None], padding=1
-        ).squeeze()
-
-        # Re-enforce monotonicity again just in case
-        source_cdf = torch.maximum(source_cdf, torch.cummax(source_cdf, dim=0)[0])
-        target_cdf = torch.maximum(target_cdf, torch.cummax(target_cdf, dim=0)[0])
-
-        # Flatten the target channel for interpolation
-        target_channel_flat = target_channel.flatten()
-
-        # Interpolate target pixel values to get their CDF values
-        interp_t_values = interp1d(
-            target_channel_flat, bin_edges[:-1], target_cdf, device=device
-        )
-
-        # Invert the source CDF to get matched pixel values
-        matched_channel_flat = interp1d_inverse(
-            interp_t_values, source_cdf, bin_edges[:-1], device=device
-        )
-
-        # Reshape back to original image shape
-        matched_channel = matched_channel_flat.reshape(target_channel.shape)
-
-        # Apply the mapping only to the valid target areas
-        matched_target_image_t[channel, :, :][t_mask_valid] = matched_channel[
-            t_mask_valid
-        ]
-
-    # Blend the images according to diffslider
-    alpha = diffslider / 100.0
-    final_image_t = (1 - alpha) * target_image_t + alpha * matched_target_image_t
-
-    # Scale back to [0, 255] and clip
-    final_image_t = torch.clamp(final_image_t * 255.0, 0.0, 255.0)
-
-    # Ensure it's on the original device and has type float
-    final_image_tensor = final_image_t.to(device).float()
-
-    return final_image_tensor
-
-
-def interp1d(x, xp, fp, device="cpu"):
-    assert torch.all(xp[1:] >= xp[:-1]), "xp must be increasing"
-
-    x = torch.clamp(x.to(device), xp[0], xp[-1])  # Clamp statt späterem torch.where
-    xp = xp.to(device)
-    fp = fp.to(device)
-
-    indices = torch.searchsorted(xp, x, right=True) - 1
-    indices = indices.clamp(0, len(xp) - 2)
-
-    x0 = xp[indices]
-    x1 = xp[indices + 1]
-    y0 = fp[indices]
-    y1 = fp[indices + 1]
-
-    denom = x1 - x0
-    denom[denom == 0] = 1e-6  # robuster gegen flache Bereiche
-
-    slope = (y1 - y0) / denom
-    y = y0 + slope * (x - x0)
-    y = torch.clamp(y, 0.0, 1.0)
-
-    return y
-
-
-def interp1d_inverse(y, fp, xp, device="cpu"):
-    assert torch.all(fp[1:] >= fp[:-1]), "fp must be increasing"
-
-    y = torch.clamp(y.to(device), fp[0], fp[-1])
-    fp = fp.to(device)
-    xp = xp.to(device)
-
-    indices = torch.searchsorted(fp, y, right=True) - 1
-    indices = indices.clamp(0, len(fp) - 2)
-
-    y0 = fp[indices]
-    y1 = fp[indices + 1]
-    x0 = xp[indices]
-    x1 = xp[indices + 1]
-
-    denom = y1 - y0
-    denom[denom == 0] = 1e-6  # gegen flache Stellen in CDF
-
-    slope = (x1 - x0) / denom
-    x = x0 + slope * (y - y0)
-    x = torch.clamp(x, 0.0, 1.0)
-
-    return x
+    return _match_histograms(source_image, target_image, diffslider, mask)
 
 
 def histogram_matching_DFL_test(source_image, target_image, diffslider):
