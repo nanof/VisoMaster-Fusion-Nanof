@@ -10682,6 +10682,19 @@ class FrameWorker(threading.Thread):
                     .contiguous()
                 )
 
+            # Only on a swapped face, never when swap_core just edits the original.
+            _iris_color_active = parameters.get("IrisColorEnableToggle", False) and (
+                valid_s_e is not None
+                or (swapper_model == "DeepFaceLive (DFM)" and bool(dfm_model_name))
+            )
+
+            # Tint before JPEG / BlockShift / ColorNoise so the iris gets the same artefacts
+            # as the rest of the face. Smaller swaps are tinted later, once upscaled to
+            # 512: tinting them here would blur the iris edge.
+            if _iris_color_active and swap.shape[-1] == 512:
+                swap = iris_color.apply(swap, parameters, self)
+                _iris_color_active = False
+
             # Artefacts: Jpeg
             if parameters["JPEGCompressionEnableToggle"]:
                 jpeg_q = int(parameters["JPEGCompressionAmountSlider"])
@@ -10761,12 +10774,6 @@ class FrameWorker(threading.Thread):
                 swap_mask = self._apply_hyperswap_native_mask(
                     swap_mask, native_swap_mask, native_mask_strength
                 )
-
-            # Only on a swapped face, never when swap_core just edits the original.
-            _iris_color_active = parameters.get("IrisColorEnableToggle", False) and (
-                valid_s_e is not None
-                or (swapper_model == "DeepFaceLive (DFM)" and bool(dfm_model_name))
-            )
 
             if is_perspective_crop:
                 if _iris_color_active:
