@@ -612,6 +612,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         },
         "PerformanceFastDetectEnableToggle": {
             "level": 1,
+            "hidden": True,
             "label": "Performance: cap detector internal size",
             "default": False,
             "help": "When enabled, the detector letterbox side is the minimum of your "
@@ -620,6 +621,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         },
         "PerformanceFastDetectCapSideSelection": {
             "level": 2,
+            "hidden": True,
             "label": "Fast-detect max side (px)",
             "options": ["416", "384", "320", "256"],
             "default": "384",

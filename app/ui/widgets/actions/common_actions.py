@@ -1059,12 +1059,33 @@ def set_widgets_values_using_face_id_parameters(
             refresh_frame(main_window)
 
 
+def fold_fast_detect_cap_into_detector_size(control: dict) -> None:
+    """
+    The fast-detect cap only lowered 'Detector internal size', so it is now hidden.
+    Move an enabled cap from an old workspace into that one control: the effective
+    side, min(size, cap), stays the same.
+    """
+    if not control.get("PerformanceFastDetectEnableToggle", False):
+        return
+    try:
+        side = int(str(control.get("DetectorInternalSizeSelection", "512")).strip())
+        cap = int(
+            str(control.get("PerformanceFastDetectCapSideSelection", "384")).strip()
+        )
+    except (TypeError, ValueError):
+        return
+    control["DetectorInternalSizeSelection"] = str(min(side, cap))
+    control["PerformanceFastDetectEnableToggle"] = False
+
+
 def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True):
     """
     Set the values of control widgets based on the `control` data in the `main_window`.
 
     Temporarily disables frame refreshing while setting values to avoid unnecessary processing.
     """
+    fold_fast_detect_cap_into_detector_size(main_window.control)
+
     # Get control values and parameter widgets from the main window
     control = main_window.control.copy()
     parameter_widgets = main_window.parameter_widgets
