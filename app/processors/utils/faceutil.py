@@ -704,6 +704,56 @@ def estimate_norm_arcface_template(lmk, src=arcface_src):
     return min_M, min_index
 
 
+# Source-side ramps only depend on the crop size and device, so keep them.
+_FEATHER_RAMP_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+@torch.no_grad()
+def build_feathered_warp_valid_mask(
+    src_h: int,
+    src_w: int,
+    m_inv: torch.Tensor,
+    dsize: tuple[int, int],
+    *,
+    inset: int = 2,
+    feather: int = 8,
+) -> torch.Tensor:
+    """Build a [1, H_dst, W_dst] inverse-warped validity mask with an inward smoothstep ramp.
+
+    Keeps the outer ``inset`` pixels and everything outside the source boundary at
+    exact 0.0 (no border-replicated pixel bleed), ramps smoothly 0 -> 1 inward over
+    ``feather`` pixels, and stays 1.0 in the interior. Ported from upstream #403.
+    """
+    device = m_inv.device
+    min_dim = min(int(src_h), int(src_w))
+    safe_inset = min(int(inset), max(0, (min_dim - 2) // 4))
+    safe_feather = min(int(feather), max(1, (min_dim - 2 * safe_inset) // 4))
+
+    key = (int(src_h), int(src_w), safe_inset, safe_feather, str(device))
+    src_mask = _FEATHER_RAMP_CACHE.get(key)
+    if src_mask is None:
+        y_idx = torch.arange(src_h, device=device, dtype=torch.float32)
+        x_idx = torch.arange(src_w, device=device, dtype=torch.float32)
+        dist_y = torch.minimum(y_idx, float(src_h - 1) - y_idx)
+        dist_x = torch.minimum(x_idx, float(src_w - 1) - x_idx)
+        ty = ((dist_y - float(safe_inset)) / float(safe_feather)).clamp(0.0, 1.0)
+        tx = ((dist_x - float(safe_inset)) / float(safe_feather)).clamp(0.0, 1.0)
+        ry = ty * ty * (3.0 - 2.0 * ty)
+        rx = tx * tx * (3.0 - 2.0 * tx)
+        src_mask = (ry.unsqueeze(1) * rx.unsqueeze(0)).unsqueeze(0).unsqueeze(0)
+        _FEATHER_RAMP_CACHE[key] = src_mask
+
+    valid_mask = kgm.warp_affine(
+        src_mask,
+        m_inv.float(),
+        dsize=(int(dsize[0]), int(dsize[1])),
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    )
+    return valid_mask.squeeze(0).clamp_(0.0, 1.0)
+
+
 # lmk is prediction; src is template
 def estimate_norm(lmk, image_size=112, mode="arcface112"):
     return estimate_norm_arcface_template(

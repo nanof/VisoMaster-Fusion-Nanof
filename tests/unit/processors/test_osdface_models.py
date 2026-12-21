@@ -203,3 +203,122 @@ def test_multipart_zip_helper_reconstructs_and_extracts_model(tmp_path, monkeypa
 
     assert multipart_zip_downloader.download_multipart_zip_model(model_data)
     assert source_model.read_bytes() == b"osdface model sidecar"
+
+
+# --- Restorer un-warp: border padding + feathered validity mask (upstream #403) ---
+
+_ARCFACE_DST = [
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+]
+_FFHQ_KPS = [
+    [192.98138, 239.94708],
+    [318.90277, 240.1936],
+    [256.63416, 314.01935],
+    [201.26117, 371.41043],
+    [313.08905, 371.15118],
+]
+
+
+def _cpu_restorers():
+    import numpy as np
+
+    mp = MagicMock()
+    mp.device = "cpu"
+    mp.get_effective_torch_device.return_value = torch.device("cpu")
+    mp.FFHQ_kps = np.array(_FFHQ_KPS)
+    mp.arcface_dst = np.array(_ARCFACE_DST, dtype=np.float32)
+    fr = FaceRestorers(mp)
+    fr._set_active_model = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    return fr
+
+
+def _ffhq_inverse(dst):
+    import numpy as np
+    from skimage import transform as trans
+
+    tform = trans.SimilarityTransform()
+    tform.estimate(np.asarray(dst, dtype=np.float64), np.array(_FFHQ_KPS))
+    return torch.from_numpy(tform.inverse.params[0:2]).float().unsqueeze(0)
+
+
+def test_apply_facerestorer_ffhq_warps_avoid_black_borders():
+    """Forward and inverse FFHQ warps must not feed or emit black strips."""
+    import numpy as np
+
+    from app.processors.utils import faceutil
+
+    fr = _cpu_restorers()
+    seen_inputs: list[torch.Tensor] = []
+
+    def _passthrough_osdface(inp, out, **_kw):
+        seen_inputs.append(inp.clone())
+        out.copy_(inp)
+        return True
+
+    fr.run_OSDFace = _passthrough_osdface  # type: ignore[method-assign]
+
+    uniform_face = torch.full((3, 512, 512), 160, dtype=torch.uint8)
+    for mode in ("inswapper128", "arcface128"):
+        seen_inputs.clear()
+        tpl = np.squeeze(faceutil.get_arcface_template(image_size=512, mode=mode))
+        out = fr.apply_facerestorer(
+            uniform_face, "Blend", "OSDFace", 100.0, 0.5, 50.0, blend_dst=tpl
+        )
+        assert len(seen_inputs) == 1
+        # Uniform 160 in [-1, 1] is ~+0.255; zero-padded black strips would be -1.0
+        assert float(seen_inputs[0].min().item()) > 0.15, mode
+        assert float(out.min().item()) >= 150.0, mode
+
+
+def test_apply_facerestorer_valid_mask_is_feathered_without_hard_seam():
+    """Where the FFHQ box ends inside the crop, the seam back to the swap is smooth."""
+    from app.processors.utils import faceutil
+
+    fr = _cpu_restorers()
+
+    def _bright_osdface(_inp, out, **_kw):
+        out.fill_(0.6)  # ~204 in [0, 255]
+        return True
+
+    fr.run_OSDFace = _bright_osdface  # type: ignore[method-assign]
+
+    orig = torch.full((3, 512, 512), 100, dtype=torch.uint8)
+    af_frontal = faceutil.src3.copy() * 4.0
+    af_frontal[:, 0] += 32.0
+    out = fr.apply_facerestorer(
+        orig, "Blend", "OSDFace", 100.0, 0.5, 50.0, blend_dst=af_frontal
+    )
+    # Bottom edge, outside the FFHQ box, keeps the original swap
+    assert abs(float(out[0, 510, 256].item()) - 100.0) < 1.0
+    # Centre gets the full restored value
+    assert abs(float(out[0, 256, 256].item()) - 204.0) < 2.0
+    col = out[0, 460:512, 256].float()
+    assert float(torch.abs(col[1:] - col[:-1]).max().item()) < 30.0
+
+
+def test_feathered_warp_valid_mask_ramps_and_zeroes_outside():
+    from app.processors.utils import faceutil
+
+    vm = faceutil.build_feathered_warp_valid_mask(
+        512,
+        512,
+        _ffhq_inverse(faceutil.get_arcface_template(512, "inswapper128")[0]),
+        (512, 512),
+    )
+    assert vm.shape == (1, 512, 512)
+    assert float(vm[0, 256, 256].item()) == 1.0
+    col = vm[0, :, 256]
+    assert float(torch.abs(col[1:] - col[:-1]).max().item()) < 0.35
+
+    af_frontal = faceutil.src3.copy() * 4.0
+    af_frontal[:, 0] += 32.0
+    vm_af = faceutil.build_feathered_warp_valid_mask(
+        512, 512, _ffhq_inverse(af_frontal), (512, 512)
+    )
+    assert float(vm_af[0, 511, 256].item()) == 0.0
+    col_af = vm_af[0, :, 256]
+    assert float(torch.abs(col_af[1:] - col_af[:-1]).max().item()) < 0.35

@@ -13,6 +13,8 @@ from torchvision.transforms import v2
 from skimage import transform as trans
 import kornia.geometry.transform as kgm
 
+from app.processors.utils import faceutil
+
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
 
@@ -964,11 +966,14 @@ class FaceRestorers:
             )
 
             # Kornia allocates a new tensor here, so we own this memory space.
+            # Border padding: the restorer must not see black strips where the
+            # 512 FFHQ crop reaches past the swap crop.
             temp = kgm.warp_affine(
                 img_b.float(),
                 M_tensor,
                 dsize=(512, 512),
                 mode="bilinear",
+                padding_mode="border",
                 align_corners=True,
             ).squeeze(0)
             # Safe to perform math operations since 'temp' is a brand new tensor
@@ -1220,9 +1225,25 @@ class FaceRestorers:
                 M_inv_tensor,
                 dsize=(dsize[0], dsize[1]),
                 mode="bilinear",
-                padding_mode="zeros",
+                padding_mode="border",
                 align_corners=True,
             ).squeeze(0)
+
+            # Outside the restored FFHQ box keep the original swap, with a feathered
+            # seam: zero padding used to leave a black strip at the crop bottom.
+            valid_mask = faceutil.build_feathered_warp_valid_mask(
+                int(out_b.shape[-2]),
+                int(out_b.shape[-1]),
+                M_inv_tensor,
+                (dsize[0], dsize[1]),
+                inset=2,
+                feather=8,
+            )
+            orig_f = swapped_face_upscaled.to(
+                device=outpred.device, dtype=outpred.dtype, non_blocking=True
+            )
+            outpred = torch.lerp(orig_f, outpred, valid_mask)
+            del valid_mask, orig_f
 
         elif restorer_type == "OSDFace" and (outpred.shape[-2], outpred.shape[-1]) != (
             swapped_face_upscaled.shape[-2],
