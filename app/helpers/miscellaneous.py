@@ -1,3 +1,4 @@
+import copy
 import math
 import os
 import sys
@@ -358,6 +359,21 @@ class ParametersDict(UserDict):
         except KeyError:
             self.__setitem__(key, self._default_parameters[key])
             return self._default_parameters[key]
+
+    def get(self, key, default=None):
+        # Python 3.12's UserDict.get() checks `key in self` (the stored data only)
+        # and so skips the default-parameter fallback of __getitem__. Older Pythons
+        # went through __getitem__. Resolve defaults again, without storing them,
+        # since workers read these dicts from other threads.
+        if key in self.data:
+            return self.data[key]
+        if key in self._default_parameters:
+            val = self._default_parameters[key]
+            # Never hand out the shared default list/dict itself.
+            if isinstance(val, (int, float, str, bool, bytes, type(None))):
+                return val
+            return copy.deepcopy(val)
+        return default
 
 
 def copy_mapping_data(value: object) -> dict[str, Any]:
