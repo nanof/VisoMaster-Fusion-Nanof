@@ -249,6 +249,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function_args": [],
         },
         "TrtDynamicBatchTuningToggle": {
+            "developer": True,
             "level": 1,
             "label": "Tune TensorRT dynamic batch profiles (ORT TensorRT EP)",
             "default": False,
@@ -258,6 +259,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "**Reload** affected ONNX models (or restart) after changing values so engines rebuild.",
         },
         "TrtMaxBatchSwapSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT max batch: swap (Inswapper / Ghost / Hyper)",
             "min_value": "1",
@@ -269,6 +271,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Upper bound for batched swap tiles. Lower → faster TRT builds and less VRAM; raise if you routinely process many faces per frame.",
         },
         "TrtOptBatchSwapSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT opt batch: swap",
             "min_value": "1",
@@ -280,6 +283,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "TensorRT ‘optimization’ batch for swap models; must be ≤ max. Typical: 2–4 for few faces, up to max for heavy multi-face.",
         },
         "TrtMaxBatchArcfaceSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT max batch: ArcFace (Inswapper128ArcFace)",
             "min_value": "1",
@@ -291,6 +295,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Max batch for ArcFace ONNX when TRT profiles are inferred from the graph.",
         },
         "TrtOptBatchArcfaceSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT opt batch: ArcFace",
             "min_value": "1",
@@ -302,6 +307,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Optimization batch for ArcFace; must be ≤ max batch.",
         },
         "TrtMaxBatchLpMotionSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT max batch: LivePortrait motion (img)",
             "min_value": "1",
@@ -313,6 +319,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Capped at 8 to match the Python batch cap for motion extraction.",
         },
         "TrtOptBatchLpMotionSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT opt batch: LivePortrait motion",
             "min_value": "1",
@@ -324,6 +331,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Must be ≤ max motion batch.",
         },
         "TrtMaxBatchLpStitchSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT max batch: LivePortrait stitch / eye / lip",
             "min_value": "1",
@@ -335,6 +343,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Batch axis for LP stitching inputs (concatenated keypoint features).",
         },
         "TrtOptBatchLpStitchSlider": {
+            "developer": True,
             "level": 2,
             "label": "TRT opt batch: LivePortrait stitch",
             "min_value": "1",
@@ -344,23 +353,6 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "parentToggle": "TrtDynamicBatchTuningToggle",
             "requiredToggleValue": True,
             "help": "Must be ≤ max stitch batch.",
-        },
-        "GpuPrimaryDeviceSelection": {
-            "level": 1,
-            "label": "GPU device",
-            "default": 0,
-            "help": "CUDA device used for TensorRT/CUDA providers, model cache paths, and the full processing pipeline.",
-        },
-        "nThreadsSlider": {
-            "level": 1,
-            "label": "Number of Threads",
-            "min_value": "1",
-            "max_value": "30",
-            "default": "4",
-            "step": 1,
-            "help": "Worker pool threads for playback/recording (face pipeline). If the profile overlay shows the frame queue pegged with 1 thread, try 2; more threads can raise GPU contention—compare session summaries on stop.",
-            "exec_function": control_actions.change_threads_number,
-            "exec_function_args": [],
         },
         "KeepControlsToggle": {
             "level": 1,
@@ -429,16 +421,6 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Target height in lines for the recorded MP4 (aspect ratio matches the pipeline frame). "
             "Typically set higher than Input Resolution Target (e.g. preview 540p, record 1080p).",
         },
-        "FrameWorkerDelayDecimalSlider": {
-            "level": 1,
-            "label": "Frame Worker Delay",
-            "min_value": "0.0",
-            "max_value": "3.0",
-            "default": "0.2",
-            "step": 0.1,
-            "decimals": 1,
-            "help": "Delay in seconds before AI processing when seeking in video. Prevents GPU overload and stuttering.",
-        },
         "PerformancePresetSelection": {
             "level": 1,
             "label": "Performance preset (video)",
@@ -459,6 +441,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function_args": [],
         },
         "PipelineProfileDisplayModeSelection": {
+            "developer": True,
             "level": 1,
             "label": "Pipeline profile (timing)",
             "options": list(pprofile_settings.PIPELINE_PROFILE_DISPLAY_MODES),
@@ -473,6 +456,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function_args": [],
         },
         "PipelineProfileAggregationSelection": {
+            "developer": True,
             "level": 2,
             "label": "Profile aggregation",
             "options": ["EMA", "Window"],
@@ -482,6 +466,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "EMA: exponential moving average per stage. Window: mean of the last N frames.",
         },
         "PipelineProfileWindowFramesSlider": {
+            "developer": True,
             "level": 2,
             "label": "Profile window (frames)",
             "min_value": "5",
@@ -493,6 +478,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Number of frames for Window mode; also bounds history for EMA updates.",
         },
         "PipelineProfileEmaAlphaDecimalSlider": {
+            "developer": True,
             "level": 2,
             "label": "EMA alpha",
             "min_value": "0.05",
@@ -505,6 +491,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Smoothing factor for EMA (higher = react faster to changes).",
         },
         "PipelineProfileGpuSyncToggle": {
+            "developer": True,
             "level": 2,
             "label": "CUDA sync between stages (accurate, slower)",
             "default": False,
@@ -513,6 +500,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Call cuda.synchronize() at each stage mark for faithful GPU times; reduces preview FPS.",
         },
         "PipelineProfileOverlayGlobalMeanColumnToggle": {
+            "developer": True,
             "level": 2,
             "label": "Profile table: single column (mean across workers)",
             "default": False,
@@ -522,6 +510,62 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "worker thread. Easier to read when using several threads; per-thread detail is hidden.",
             "exec_function": graphics_view_actions.on_pipeline_profile_global_mean_column_toggle,
             "exec_function_args": [],
+        },
+        "ArcFaceBatchInferenceToggle": {
+            "hidden": True,
+            "level": 1,
+            "label": "Batch ArcFace (2+ faces, Inswapper128 path)",
+            "default": True,
+            "help": "When several faces need embeddings on the same frame, run one batched ORT call "
+            "(Inswapper128ArcFace + Opal/Pearl, non-Custom). Falls back per-face if batch fails.",
+        },
+        "PerformanceSceneCutArcFaceRefreshEnableToggle": {
+            "hidden": True,
+            "level": 1,
+            "label": "Scene cut → force fresh ArcFace (1 frame)",
+            "default": True,
+            "help": "If the downscaled luminance histogram jumps, skip lazy track reuse once so "
+            "embeddings refresh after hard cuts.",
+        },
+        "PerformanceSceneCutHistogramDiffDecimalSlider": {
+            "hidden": True,
+            "level": 2,
+            "label": "Scene cut histogram L1 threshold",
+            "min_value": "0.1",
+            "max_value": "0.9",
+            "default": "0.35",
+            "step": 0.05,
+            "decimals": 2,
+            "parentToggle": "PerformanceSceneCutArcFaceRefreshEnableToggle",
+            "requiredToggleValue": True,
+            "help": "Higher = fewer false scene cuts; lower = more refreshes.",
+        },
+        "ModelWarmupOnLoadToggle": {
+            "hidden": True,
+            "level": 1,
+            "label": "Warm up model after load (1 dummy inference)",
+            "default": True,
+            "help": "Runs a minimal TensorRT/ONNX bind after a successful load to reduce first-frame hitch.",
+        },
+    },
+    "Advanced (performance and memory)": {
+        "nThreadsSlider": {
+            "level": 1,
+            "label": "Number of Threads",
+            "min_value": "1",
+            "max_value": "30",
+            "default": "4",
+            "step": 1,
+            "help": "Worker pool threads for playback/recording (face pipeline). If the profile overlay shows the frame queue pegged with 1 thread, try 2; more threads can raise GPU contention—compare session summaries on stop.",
+            "exec_function": control_actions.change_threads_number,
+            "exec_function_args": [],
+        },
+        "PipelineSeparateCudaStreamsToggle": {
+            "level": 1,
+            "label": "Separate CUDA streams (feeder vs workers)",
+            "default": False,
+            "help": "Use dedicated CUDA streams for feeder detection and worker inference to improve "
+            "GPU overlap on some drivers. If unstable, turn off. For Nsight: set VISIOMASTER_NVTX=1.",
         },
         "PipelineInflightBufferMultiplierSlider": {
             "level": 1,
@@ -533,19 +577,99 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Frame queue max ≈ preroll × this value (preroll scales with worker threads). "
             "Higher = more overlap between feeder and workers if RAM allows; lower = less latency/RAM.",
         },
-        "PipelineSeparateCudaStreamsToggle": {
+        "FrameWorkerDelayDecimalSlider": {
             "level": 1,
-            "label": "Separate CUDA streams (feeder vs workers)",
-            "default": False,
-            "help": "Use dedicated CUDA streams for feeder detection and worker inference to improve "
-            "GPU overlap on some drivers. If unstable, turn off. For Nsight: set VISIOMASTER_NVTX=1.",
+            "label": "Frame Worker Delay",
+            "min_value": "0.0",
+            "max_value": "3.0",
+            "default": "0.2",
+            "step": 0.1,
+            "decimals": 1,
+            "help": "Delay in seconds before AI processing when seeking in video. Prevents GPU overload and stuttering.",
         },
-        "ArcFaceBatchInferenceToggle": {
+        "GpuPrimaryDeviceSelection": {
             "level": 1,
-            "label": "Batch ArcFace (2+ faces, Inswapper128 path)",
-            "default": True,
-            "help": "When several faces need embeddings on the same frame, run one batched ORT call "
-            "(Inswapper128ArcFace + Opal/Pearl, non-Custom). Falls back per-face if batch fails.",
+            "label": "GPU device",
+            "default": 0,
+            "help": "CUDA device used for TensorRT/CUDA providers, model cache paths, and the full processing pipeline.",
+        },
+        "DetectorInternalSizeSelection": {
+            "level": 1,
+            "label": "Detector internal size",
+            "options": [
+                "512",
+                "416",
+                "384",
+                "320",
+                "256",
+                "224",
+                "192",
+                "160",
+                "128",
+            ],
+            "default": "512",
+            "help": "Shown only when the selected detector accepts a variable letterbox (dynamic ONNX). Yolo/Yunet/Yolo VR180 use 640×640 in code; fixed-shape RetinaFace/SCRFD use the model’s compiled side — the control is hidden and the value is set automatically.",
+        },
+        "PerformanceFastDetectEnableToggle": {
+            "level": 1,
+            "label": "Performance: cap detector internal size",
+            "default": False,
+            "help": "When enabled, the detector letterbox side is the minimum of your "
+            "'Detector internal size' and the cap below. Faster feeder / detection; "
+            "small or distant faces may be missed or less stable.",
+        },
+        "PerformanceFastDetectCapSideSelection": {
+            "level": 2,
+            "label": "Fast-detect max side (px)",
+            "options": ["416", "384", "320", "256"],
+            "default": "384",
+            "parentToggle": "PerformanceFastDetectEnableToggle",
+            "requiredToggleValue": True,
+            "help": "Upper bound for detector input side when the cap above is enabled.",
+        },
+        "PerformanceDetectTrackRoiEnableToggle": {
+            "level": 1,
+            "label": "Detection: track-guided ROI on skip frames",
+            "default": False,
+            "help": "When Face Detection Interval > 1 and ByteTrack ids exist, run RetinaFace on a "
+            "padded crop around the last bbox instead of the full frame on skip frames. Full-frame "
+            "detection still runs on interval boundaries.",
+        },
+        "PerformanceDetectTrackRoiPadPercentSlider": {
+            "level": 2,
+            "label": "Track ROI pad (% of max(w,h))",
+            "min_value": "20",
+            "max_value": "120",
+            "default": "55",
+            "step": 5,
+            "parentToggle": "PerformanceDetectTrackRoiEnableToggle",
+            "requiredToggleValue": True,
+            "help": "Padding around the union of previous-frame track boxes before clamping to image.",
+        },
+        "PerformanceRecognitionMaxArcFacePerFrameSlider": {
+            "level": 1,
+            "label": "Performance: max ArcFace runs per frame (0 = all)",
+            "min_value": "0",
+            "max_value": "16",
+            "default": "0",
+            "step": 1,
+            "help": "After geometry cache and lazy track reuse, at most this many faces still "
+            "missing an embedding get a new ArcFace this frame (largest boxes first). 0 = no limit. "
+            "If a face is skipped but ByteTrack has a prior embedding, that stale embedding is "
+            "reused so swap can still run.",
+        },
+        "PerformanceRecognitionLazyArcFaceIntervalSlider": {
+            "level": 1,
+            "label": "Performance: min frames between real ArcFace (track), 1=off",
+            "min_value": "1",
+            "max_value": "15",
+            "default": "1",
+            "step": 1,
+            "help": "When >1 and ByteTrack IDs exist, after geometry cache misses reuse the last "
+            "embedding for the same track without running ArcFace until this many frames have "
+            "passed since the last *new* ArcFace for that track. Saves GPU when faces move enough "
+            "to miss IoU/kps thresholds; risk of wrong target match on fast cuts or identity "
+            "changes. Without tracking (no ids), this path does not apply.",
         },
         "PerformanceArcFaceCenterBiasSlider": {
             "level": 1,
@@ -591,24 +715,11 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "last *fresh* ArcFace (same idea as global lazy track, but only for faces you are already "
             "swapping). Geometry cache and scene-cut refresh still apply first.",
         },
-        "PerformanceSceneCutArcFaceRefreshEnableToggle": {
+        "PerformanceRecognitionEmbeddingsFp16Toggle": {
             "level": 1,
-            "label": "Scene cut → force fresh ArcFace (1 frame)",
-            "default": True,
-            "help": "If the downscaled luminance histogram jumps, skip lazy track reuse once so "
-            "embeddings refresh after hard cuts.",
-        },
-        "PerformanceSceneCutHistogramDiffDecimalSlider": {
-            "level": 2,
-            "label": "Scene cut histogram L1 threshold",
-            "min_value": "0.1",
-            "max_value": "0.9",
-            "default": "0.35",
-            "step": 0.05,
-            "decimals": 2,
-            "parentToggle": "PerformanceSceneCutArcFaceRefreshEnableToggle",
-            "requiredToggleValue": True,
-            "help": "Higher = fewer false scene cuts; lower = more refreshes.",
+            "label": "Store recognition embeddings as FP16 in RAM",
+            "default": False,
+            "help": "Reduces CPU cache footprint; values promoted to FP32 before ArcFace-related math.",
         },
         "PerformanceSwapperAutoresHysteresisEnableToggle": {
             "level": 1,
@@ -629,25 +740,6 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "requiredToggleValue": True,
             "help": "Tunes the scale deadband when downgrading auto-res tier: lower alpha = wider margin "
             "(stick to the previous resolution longer); higher alpha = tighter margin (react sooner).",
-        },
-        "PerformanceDetectTrackRoiEnableToggle": {
-            "level": 1,
-            "label": "Detection: track-guided ROI on skip frames",
-            "default": False,
-            "help": "When Face Detection Interval > 1 and ByteTrack ids exist, run RetinaFace on a "
-            "padded crop around the last bbox instead of the full frame on skip frames. Full-frame "
-            "detection still runs on interval boundaries.",
-        },
-        "PerformanceDetectTrackRoiPadPercentSlider": {
-            "level": 2,
-            "label": "Track ROI pad (% of max(w,h))",
-            "min_value": "20",
-            "max_value": "120",
-            "default": "55",
-            "step": 5,
-            "parentToggle": "PerformanceDetectTrackRoiEnableToggle",
-            "requiredToggleValue": True,
-            "help": "Padding around the union of previous-frame track boxes before clamping to image.",
         },
         "ModelUnloadGraceSecondsSlider": {
             "level": 1,
@@ -672,17 +764,91 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "Keep models alive is on. Does not unload the active swapper mid-playback. "
             "Runs after the unused-model grace period above.",
         },
-        "ModelWarmupOnLoadToggle": {
+        "KeepModelsAliveToggle": {
             "level": 1,
-            "label": "Warm up model after load (1 dummy inference)",
+            "label": "Keep Loaded Models in Memory",
             "default": False,
-            "help": "Runs a minimal TensorRT/ONNX bind after a successful load to reduce first-frame hitch.",
+            "help": "Stops the models from automatically unloading when changing settings, only with CLEAR GPU button. "
+            "Also disables the unused-model grace timer and idle eviction.",
         },
-        "PerformanceRecognitionEmbeddingsFp16Toggle": {
+        "AccurateAudioVideoSyncToggle": {
             "level": 1,
-            "label": "Store recognition embeddings as FP16 in RAM",
+            "label": "Accurate Audio-Video Sync",
             "default": False,
-            "help": "Reduces CPU cache footprint; values promoted to FP32 before ArcFace-related math.",
+            "help": "Start live preview audio and video from the preceding video keyframe. This improves audio/video sync after seeking, but playback can begin before the requested frame. Recording always starts at the requested frame.",
+        },
+        "VideoPlaybackAudioSyncPreviewToggle": {
+            "level": 1,
+            "label": "Sync preview to live audio",
+            "default": False,
+            "help": "Preview only: when Live Sound is on, drive the preview timeline from "
+            "the same wall-clock origin as ffplay (container fps × playback speed), so video "
+            "stays aligned with what you hear. If swap/decode lags, the feeder catches up in "
+            "several small seeks (smoother than one big jump). Disable for classic metronome "
+            "pacing. No effect without Live Sound or while recording.",
+        },
+        "VideoPlaybackAudioSyncMinLagSlider": {
+            "level": 2,
+            "label": "Audio sync — min lag (frames)",
+            "min_value": "2",
+            "max_value": "60",
+            "default": "8",
+            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
+            "requiredToggleValue": True,
+            "step": 1,
+            "help": "Start catch-up only when preview is at least this many frames behind the "
+            "audio timeline. Higher = fewer seeks, more risk of visible desync before action.",
+        },
+        "VideoPlaybackAudioSyncCatchupSlicesSlider": {
+            "level": 2,
+            "label": "Audio sync — spread lag over (steps)",
+            "min_value": "2",
+            "max_value": "15",
+            "default": "5",
+            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
+            "requiredToggleValue": True,
+            "step": 1,
+            "help": "Roughly how many seeks to close each lag gap (larger = smaller steps per seek, smoother).",
+        },
+        "VideoPlaybackAudioSyncMaxStepSlider": {
+            "level": 2,
+            "label": "Audio sync — max frames per seek",
+            "min_value": "2",
+            "max_value": "90",
+            "default": "12",
+            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
+            "requiredToggleValue": True,
+            "step": 1,
+            "help": "Cap on how many frames one catch-up seek may skip. Lower = gentler; very low may "
+            "struggle if the pipeline is much slower than realtime.",
+        },
+        "VideoPlaybackAudioSyncMinSeekIntervalDecimalSlider": {
+            "level": 2,
+            "label": "Audio sync — min seek interval (s)",
+            "min_value": "0.01",
+            "max_value": "0.30",
+            "default": "0.04",
+            "step": 0.01,
+            "decimals": 2,
+            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
+            "requiredToggleValue": True,
+            "help": "Minimum time between catch-up seeks. Higher reduces seek thrashing; lower reacts faster.",
+        },
+        "DilatationTypeSelection": {
+            "level": 1,
+            "label": "Mask Dilatation Type",
+            "options": ["conv", "pool", "iter_pool"],
+            "default": "conv",
+            "help": "Max_Pool2d is faster but conv2d is more precise (especially on higher dilatation values)",
+        },
+        "MaxDFMModelsSlider": {
+            "level": 1,
+            "label": "Maximum DFM Models to use",
+            "min_value": "1",
+            "max_value": "5",
+            "default": "1",
+            "step": 1,
+            "help": "Set the maximum number of DFM Models to keep in memory at a time. Set this based on your GPU's VRAM",
         },
     },
     "Output Settings": {
@@ -707,6 +873,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
     },
     "Video Playback Settings": {
         "PyNvVideoCodecDecodeToggle": {
+            "hidden": True,
             "level": 1,
             "label": "Hardware GPU Video Decoding",
             "default": True,
@@ -784,6 +951,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "When enabled, entering Theatre Mode also switches the window to fullscreen and restores the previous window state when Theatre Mode is turned off.",
         },
         "VideoPlaybackBenchSameFrameToggle": {
+            "developer": True,
             "level": 1,
             "label": "Benchmark: repeat same frame",
             "default": False,
@@ -888,6 +1056,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function_args": ["PreviewFsr1SharpnessDecimalSlider"],
         },
         "PreviewFsr1ShadersEnableToggle": {
+            "developer": True,
             "level": 2,
             "label": "FSR1: EASU+RCAS shaders",
             "default": True,
@@ -938,6 +1107,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function_args": ["PreviewNisSharpnessDecimalSlider"],
         },
         "PreviewNisShadersEnableToggle": {
+            "developer": True,
             "level": 2,
             "label": "NIS: NVScaler compute",
             "default": True,
@@ -991,69 +1161,6 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "step": 0.01,
             "decimals": 2,
             "help": "Set the audio starting delay to adjust for latency.",
-        },
-        "AccurateAudioVideoSyncToggle": {
-            "level": 1,
-            "label": "Accurate Audio-Video Sync",
-            "default": False,
-            "help": "Start live preview audio and video from the preceding video keyframe. This improves audio/video sync after seeking, but playback can begin before the requested frame. Recording always starts at the requested frame.",
-        },
-        "VideoPlaybackAudioSyncPreviewToggle": {
-            "level": 1,
-            "label": "Sync preview to live audio",
-            "default": False,
-            "help": "Preview only: when Live Sound is on, drive the preview timeline from "
-            "the same wall-clock origin as ffplay (container fps × playback speed), so video "
-            "stays aligned with what you hear. If swap/decode lags, the feeder catches up in "
-            "several small seeks (smoother than one big jump). Disable for classic metronome "
-            "pacing. No effect without Live Sound or while recording.",
-        },
-        "VideoPlaybackAudioSyncMinLagSlider": {
-            "level": 2,
-            "label": "Audio sync — min lag (frames)",
-            "min_value": "2",
-            "max_value": "60",
-            "default": "8",
-            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
-            "requiredToggleValue": True,
-            "step": 1,
-            "help": "Start catch-up only when preview is at least this many frames behind the "
-            "audio timeline. Higher = fewer seeks, more risk of visible desync before action.",
-        },
-        "VideoPlaybackAudioSyncCatchupSlicesSlider": {
-            "level": 2,
-            "label": "Audio sync — spread lag over (steps)",
-            "min_value": "2",
-            "max_value": "15",
-            "default": "5",
-            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
-            "requiredToggleValue": True,
-            "step": 1,
-            "help": "Roughly how many seeks to close each lag gap (larger = smaller steps per seek, smoother).",
-        },
-        "VideoPlaybackAudioSyncMaxStepSlider": {
-            "level": 2,
-            "label": "Audio sync — max frames per seek",
-            "min_value": "2",
-            "max_value": "90",
-            "default": "12",
-            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
-            "requiredToggleValue": True,
-            "step": 1,
-            "help": "Cap on how many frames one catch-up seek may skip. Lower = gentler; very low may "
-            "struggle if the pipeline is much slower than realtime.",
-        },
-        "VideoPlaybackAudioSyncMinSeekIntervalDecimalSlider": {
-            "level": 2,
-            "label": "Audio sync — min seek interval (s)",
-            "min_value": "0.01",
-            "max_value": "0.30",
-            "default": "0.04",
-            "step": 0.01,
-            "decimals": 2,
-            "parentToggle": "VideoPlaybackAudioSyncPreviewToggle",
-            "requiredToggleValue": True,
-            "help": "Minimum time between catch-up seeks. Higher reduces seek thrashing; lower reacts faster.",
         },
         "SliderMouseWheelControlToggle": {
             "level": 1,
@@ -1342,15 +1449,6 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "parentToggle": "VR180ModeEnableToggle",
             "requiredToggleValue": True,
         },
-        "MaxDFMModelsSlider": {
-            "level": 1,
-            "label": "Maximum DFM Models to use",
-            "min_value": "1",
-            "max_value": "5",
-            "default": "1",
-            "step": 1,
-            "help": "Set the maximum number of DFM Models to keep in memory at a time. Set this based on your GPU's VRAM",
-        },
         "EmbMergeMethodSelection": {
             "level": 1,
             "label": "Embedding Merge Method",
@@ -1407,23 +1505,6 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "step": 1,
             "help": "How often to run the full face detector. Higher values improve FPS but may lose fast-moving faces. 1 = Detect every frame (Slowest).",
         },
-        "DetectorInternalSizeSelection": {
-            "level": 1,
-            "label": "Detector internal size",
-            "options": [
-                "512",
-                "416",
-                "384",
-                "320",
-                "256",
-                "224",
-                "192",
-                "160",
-                "128",
-            ],
-            "default": "512",
-            "help": "Shown only when the selected detector accepts a variable letterbox (dynamic ONNX). Yolo/Yunet/Yolo VR180 use 640×640 in code; fixed-shape RetinaFace/SCRFD use the model’s compiled side — the control is hidden and the value is set automatically.",
-        },
         "MaxFacesToDetectSlider": {
             "level": 1,
             "label": "Max No of Faces to Detect",
@@ -1432,48 +1513,6 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "default": "20",
             "step": 1,
             "help": "Set the maximum number of faces to detect in a frame. When the frame holds more faces than this, the biggest ones are kept and the smaller ones are dropped, wherever they are in the frame.",
-        },
-        "PerformanceFastDetectEnableToggle": {
-            "level": 1,
-            "label": "Performance: cap detector internal size",
-            "default": False,
-            "help": "When enabled, the detector letterbox side is the minimum of your "
-            "'Detector internal size' and the cap below. Faster feeder / detection; "
-            "small or distant faces may be missed or less stable.",
-        },
-        "PerformanceFastDetectCapSideSelection": {
-            "level": 2,
-            "label": "Fast-detect max side (px)",
-            "options": ["416", "384", "320", "256"],
-            "default": "384",
-            "parentToggle": "PerformanceFastDetectEnableToggle",
-            "requiredToggleValue": True,
-            "help": "Upper bound for detector input side when the cap above is enabled.",
-        },
-        "PerformanceRecognitionMaxArcFacePerFrameSlider": {
-            "level": 1,
-            "label": "Performance: max ArcFace runs per frame (0 = all)",
-            "min_value": "0",
-            "max_value": "16",
-            "default": "0",
-            "step": 1,
-            "help": "After geometry cache and lazy track reuse, at most this many faces still "
-            "missing an embedding get a new ArcFace this frame (largest boxes first). 0 = no limit. "
-            "If a face is skipped but ByteTrack has a prior embedding, that stale embedding is "
-            "reused so swap can still run.",
-        },
-        "PerformanceRecognitionLazyArcFaceIntervalSlider": {
-            "level": 1,
-            "label": "Performance: min frames between real ArcFace (track), 1=off",
-            "min_value": "1",
-            "max_value": "15",
-            "default": "1",
-            "step": 1,
-            "help": "When >1 and ByteTrack IDs exist, after geometry cache misses reuse the last "
-            "embedding for the same track without running ArcFace until this many frames have "
-            "passed since the last *new* ArcFace for that track. Saves GPU when faces move enough "
-            "to miss IoU/kps thresholds; risk of wrong target match on fast cuts or identity "
-            "changes. Without tracking (no ids), this path does not apply.",
         },
         "AutoRotationToggle": {
             "level": 1,
@@ -1591,6 +1630,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             ),
         },
         "ShowYawNetRingToggle": {
+            "developer": True,
             "level": 3,
             "label": "Show Head Yaw Ring",
             "default": False,
@@ -1631,12 +1671,14 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Increases stability by averaging multiple points for eyes (Recommended for 203/478 models).",
         },
         "ShowLandmarksEnableToggle": {
+            "developer": True,
             "level": 1,
             "label": "Show Landmarks",
             "default": False,
             "help": "Show Landmarks in realtime.",
         },
         "ShowAllDetectedFacesBBoxToggle": {
+            "developer": True,
             "level": 1,
             "label": "Show Bounding Boxes",
             "default": False,
@@ -1709,6 +1751,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function_args": [],
         },
         "ShowByteTrackBBoxToggle": {
+            "developer": True,
             "level": 1,
             "label": "Show ByteTrack Bounding Boxes",
             "default": False,
@@ -1969,12 +2012,12 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         },
     },
     "Misc": {
-        "KeepModelsAliveToggle": {
+        "DeveloperModeEnableToggle": {
             "level": 1,
-            "label": "Keep Loaded Models in Memory",
+            "label": "Developer Mode",
             "default": False,
-            "help": "Stops the models from automatically unloading when changing settings, only with CLEAR GPU button. "
-            "Also disables the unused-model grace timer and idle eviction.",
+            "help": "Show diagnostic and developer settings: TensorRT batch profiles, pipeline profiling, benchmark mode, debug overlays and console info.",
+            "exec_function": control_actions.apply_developer_mode,
         },
         "TargetMediaFolderRecursiveToggle": {
             "level": 1,
@@ -1995,6 +2038,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Saves the output image from Save Image or Batch Process to JPG format instead of PNG.",
         },
         "CommandLineDebugEnableToggle": {
+            "developer": True,
             "level": 1,
             "label": "Commandline Infos",
             "default": False,
@@ -2018,22 +2062,17 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "default": False,
             "help": 'Do not show the "load last workspace" dialog when open then app, always load last workspace.',
         },
-        "DilatationTypeSelection": {
-            "level": 1,
-            "label": "Mask Dilatation Type",
-            "options": ["conv", "pool", "iter_pool"],
-            "default": "conv",
-            "help": "Max_Pool2d is faster but conv2d is more precise (especially on higher dilatation values)",
-        },
     },
     "Experimental Settings (very experimental, better don´t touch)": {
         "ActivateexperimentalsettingsEnableToggle": {
+            "hidden": True,
             "level": 1,
             "label": "Experimental settings",
             "default": False,
             "help": "Enable AutoColor Transfer: 1. Hans Test without mask, 2. Hans Test with mask, 3. DFL Method without mask, 4. DFL Original Method.",
         },
         "AnalyseImageEnableToggle": {
+            "hidden": True,
             "level": 2,
             "label": "Analyse Image",
             "default": False,
@@ -2061,6 +2100,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         #            'help': 'Adjust where the second Xseg Mask gets applied.'
         #        },
         "get_cropped_face_kpsTypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "get cropped face kps",
             "options": ["NEAREST", "BILINEAR"],
@@ -2070,6 +2110,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "original_face_128_384TypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "original_128_384",
             "options": ["NEAREST", "BILINEAR"],
@@ -2079,6 +2120,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "original_face_512TypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "original_512",
             "options": ["NEAREST", "BILINEAR"],
@@ -2088,6 +2130,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "UntransformTypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "Untransform",
             "options": ["NEAREST", "BILINEAR"],
@@ -2097,6 +2140,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "ScalebackFrameTypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "Scaleback Frame",
             "options": ["NEAREST", "BILINEAR", "BICUBIC"],
@@ -2106,6 +2150,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "expression_faceeditor_t256TypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "Expression_faceeditor_t256",
             "options": ["NEAREST", "BILINEAR"],
@@ -2115,6 +2160,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "expression_faceeditor_backTypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "Expression_faceeditor_back",
             "options": ["NEAREST", "BILINEAR"],
@@ -2124,6 +2170,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "block_shiftTypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "block shift",
             "options": ["NEAREST", "BILINEAR"],
@@ -2133,6 +2180,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Experimental! for basic functionality testing. changes the interpolation type for necessary pipeline functions (resize/rotation/etc. of image). caution, influences Autorestore calculation",
         },
         "AntialiasTypeSelection": {
+            "hidden": True,
             "level": 2,
             "label": "Antialias",
             "options": ["False", "True"],

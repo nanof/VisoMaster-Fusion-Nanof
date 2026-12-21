@@ -1,5 +1,5 @@
 from collections import deque
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 from pathlib import Path
 from functools import partial
 import copy
@@ -176,6 +176,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.parameter_widgets: ParametersWidgetTypes = {}
         self._control_widget_mirrors: dict[str, list] = {}
         self._parameter_widget_mirrors: dict[str, list] = {}
+        # Rows flagged "developer" in the layout data, shown only with
+        # Developer Mode on, and the sections that hold them.
+        self.developer_widgets: dict[str, Any] = {}
+        self.developer_sections: list[tuple[Any, list]] = []
         # First-run defaults only. A saved workspace's section states, loaded
         # later, replace these. Swapper and Masks stay open; the rest of Face
         # Swap starts collapsed, including Hair Matting.

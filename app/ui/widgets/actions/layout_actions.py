@@ -118,6 +118,7 @@ def add_widgets_to_tab_layout(
         )
         category_layout = QtWidgets.QFormLayout()
         group_box.content_widget.setLayout(category_layout)
+        section_widgets: list = []
         main_window.register_parameter_section(section_id, group_box)
 
         for widget_name, widget_data in widgets.items():
@@ -127,7 +128,9 @@ def add_widgets_to_tab_layout(
                 )
                 continue
 
-            is_hidden = bool(widget_data.get("hidden", False))
+            is_developer = bool(widget_data.get("developer", False))
+            # Developer rows start hidden; Developer Mode shows them later.
+            is_hidden = bool(widget_data.get("hidden", False)) or is_developer
             spacing_level = cast(int, widget_data["level"])
             label = QtWidgets.QLabel(cast(str, widget_data["label"]))
             label.setToolTip(cast(str, widget_data["help"]))
@@ -806,8 +809,12 @@ def add_widgets_to_tab_layout(
             horizontal_layout.setContentsMargins(spacing_level * 10, 0, 0, 0)
             widget.row_widget = row_widget
             widget._layout_hidden = is_hidden
+            widget._layout_developer = is_developer
             if is_hidden:
                 row_widget.setVisible(False)
+            if is_developer:
+                main_window.developer_widgets[widget_name] = widget
+            section_widgets.append(widget)
             main_window.parameter_widgets[widget_name] = widget
             if bind_control:
                 if data_type == "control":
@@ -822,6 +829,12 @@ def add_widgets_to_tab_layout(
         category_layout.setVerticalSpacing(2)
         category_layout.setHorizontalSpacing(2)
         layout.addWidget(group_box)
+        # A section whose rows are all hidden is hidden too; if any of them is a
+        # developer row, Developer Mode shows the section again.
+        if section_widgets and all(w._layout_hidden for w in section_widgets):
+            group_box.setVisible(False)
+            if any(getattr(w, "_layout_developer", False) for w in section_widgets):
+                main_window.developer_sections.append((group_box, section_widgets))
 
     layout.addStretch(1)
 

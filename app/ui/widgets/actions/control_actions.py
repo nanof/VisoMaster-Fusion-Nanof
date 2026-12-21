@@ -394,6 +394,34 @@ def build_theme_stylesheet(theme_name: str) -> str:
     )
 
 
+def apply_developer_mode(main_window: "MainWindow", enabled) -> None:
+    """Settings → Misc: show or hide the rows flagged "developer" in the layout data."""
+    enabled = bool(enabled)
+    widgets = main_window.developer_widgets
+    for widget in widgets.values():
+        widget._layout_hidden = not enabled
+    parents: set[str] = set()
+    for name, widget in widgets.items():
+        layout_info = widget.group_layout_data.get(name, {})
+        parent_names = [
+            layout_info.get("parentSelection", ""),
+            *str(layout_info.get("parentToggle", "")).replace("|", "&").split("&"),
+        ]
+        parent_names = [p.strip() for p in parent_names if p.strip()]
+        if parent_names:
+            parents.update(parent_names)
+        else:
+            common_widget_actions.set_parameter_row_visibility(widget, enabled)
+    for parent_name in parents:
+        parent_widget = main_window.parameter_widgets.get(parent_name)
+        if parent_widget is not None:
+            common_widget_actions.show_hide_related_widgets(
+                main_window, parent_widget, parent_name
+            )
+    for group_box, section_widgets in main_window.developer_sections:
+        group_box.setVisible(any(not w._layout_hidden for w in section_widgets))
+
+
 def change_theme(main_window: "MainWindow", new_theme):
     app = QtWidgets.QApplication.instance()
 
