@@ -27,6 +27,12 @@ BYPASS = "MuseTalkBypassToggle"
 MOUTH_ONLY = "MuseTalkMouthOnlyToggle"
 
 
+@pytest.fixture(autouse=True)
+def _no_gpu_memory_bar(monkeypatch) -> None:
+    """update_control also refreshes the VRAM bar, which these windows lack."""
+    monkeypatch.setattr(cwa, "update_gpu_memory_progressbar", lambda *a, **k: None)
+
+
 class _Processor:
     def __init__(self, processing: bool = False) -> None:
         self.processing = processing

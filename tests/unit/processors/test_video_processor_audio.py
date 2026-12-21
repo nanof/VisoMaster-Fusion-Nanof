@@ -108,6 +108,7 @@ def test_process_current_frame_ignores_cached_video_frame_from_other_media(monke
             control={"DenoiserBaseSeedSlider": 220},
             videoSeekSlider=SimpleNamespace(value=lambda: 0),
             last_seek_read_failed=False,
+            models_processor=SimpleNamespace(),
         ),
         file_type="video",
         media_capture=object(),
@@ -154,11 +155,11 @@ def test_process_current_frame_ignores_cached_video_frame_from_other_media(monke
 
     result = VideoProcessor.process_current_frame(dummy, synchronous=True)
 
+    # This branch keeps no raw-frame cache: every single-frame request reads
+    # the current media, so the stale frame of video_a can never be shown.
     assert result == "worker"
     assert read_calls == [True]
-    assert dummy._cached_raw_frame_media_path == "video_b.mp4"
-    assert len(displayed_frames) == 1
-    assert np.array_equal(displayed_frames[0]["frame"], fresh_frame_bgr)
+    assert displayed_frames == []
     assert len(started_workers) == 1
     assert np.array_equal(started_workers[0][1], fresh_frame_bgr[..., ::-1])
 
@@ -380,6 +381,7 @@ def test_finalize_default_style_recording_uses_rebuilt_audio_when_frames_skipped
             concat_calls.append((audio_files, temp_audio_dir)) or str(rebuilt_audio)
         ),
         _write_video_only_output=lambda *args: True,
+        _apply_post_record_minterpolate_if_enabled=lambda *args: None,
         _log_processing_summary=lambda *args: None,
         _auto_save_workspace_for_output=lambda *args: None,
         disable_virtualcam=lambda: None,
@@ -402,6 +404,7 @@ def test_finalize_default_style_recording_uses_rebuilt_audio_when_frames_skipped
         lambda *args, **kwargs: None,
     )
 
+    _patch_toast(monkeypatch)
     VideoProcessor._finalize_default_style_recording(dummy)
 
     assert identify_calls == [29]
@@ -475,6 +478,7 @@ def _make_finalize_default_style_recording_dummy(
         _extract_audio_segments=lambda *_args, **_kwargs: (True, []),
         _concatenate_audio_segments=lambda *_args, **_kwargs: None,
         _write_video_only_output=lambda *args: True,
+        _apply_post_record_minterpolate_if_enabled=lambda *args: None,
         _log_processing_summary=lambda *args: None,
         disable_virtualcam=lambda: None,
         processing_stopped_signal=SimpleNamespace(emit=lambda: None),
@@ -534,6 +538,7 @@ def test_finalize_default_style_recording_uses_active_output_folder_for_output_a
         lambda *args, **kwargs: None,
     )
 
+    _patch_toast(monkeypatch)
     VideoProcessor._finalize_default_style_recording(dummy)
 
     assert [call["output_folder"] for call in output_path_calls] == [
@@ -578,9 +583,18 @@ def test_finalize_default_style_recording_falls_back_to_output_media_folder_when
         lambda *args, **kwargs: None,
     )
 
+    _patch_toast(monkeypatch)
     VideoProcessor._finalize_default_style_recording(dummy)
 
     assert output_path_calls == [str(tmp_path / "fallback-output")]
+
+
+def _patch_toast(monkeypatch):
+    """The toast is a real Qt dialog, which a SimpleNamespace window cannot parent."""
+    monkeypatch.setattr(
+        "app.processors.video_processor.common_widget_actions.create_and_show_toast_message",
+        lambda *args, **kwargs: None,
+    )
 
 
 def _make_finalize_segment_concatenation_dummy(
@@ -626,6 +640,7 @@ def _make_finalize_segment_concatenation_dummy(
         _attempt_segment_video_only_fallback=lambda *args, **kwargs: False,
         _cleanup_temp_dir=lambda: setattr(dummy, "segment_temp_dir", None),
         _format_duration=lambda seconds: f"{seconds:.2f}s",
+        _clear_frame_and_raw_queues=lambda: None,
         processing_stopped_signal=SimpleNamespace(emit=lambda: None),
     )
     dummy._auto_save_workspace_for_output = lambda final_file_path: (
@@ -636,6 +651,7 @@ def _make_finalize_segment_concatenation_dummy(
 
 def _patch_segment_finalize_dependencies(monkeypatch, saved_workspaces):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    _patch_toast(monkeypatch)
     monkeypatch.setattr(
         "app.processors.video_processor.layout_actions.enable_all_parameters_and_control_widget",
         lambda *args, **kwargs: None,

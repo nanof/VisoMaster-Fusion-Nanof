@@ -6,12 +6,21 @@ if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
 
 
+# Upstream names on the left; this branch's generated UI keeps the older names.
+_LEGACY_FILTER_CHECKBOX_NAMES = {
+    "targetVideosFilterImagesCheckBox": "filterImagesCheckBox",
+    "targetVideosFilterVideosCheckBox": "filterVideosCheckBox",
+    "targetVideosFilterWebcamsCheckBox": "filterWebcamsCheckBox",
+}
+
+
 def _get_target_video_filter_checked(
     main_window: "MainWindow", action_name: str, checkbox_name: str, default: bool
 ) -> bool:
-    checkbox = getattr(main_window, checkbox_name, None)
-    if checkbox is not None:
-        return checkbox.isChecked()
+    for name in (checkbox_name, _LEGACY_FILTER_CHECKBOX_NAMES.get(checkbox_name)):
+        checkbox = getattr(main_window, name, None) if name else None
+        if checkbox is not None:
+            return checkbox.isChecked()
 
     action = getattr(main_window, action_name, None)
     if action is not None:

@@ -22,6 +22,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from app.ui import main_ui  # noqa: F401  # load the real modules before stubbing
+
 # ---------------------------------------------------------------------------
 # Stub every heavy import before the module is loaded
 # ---------------------------------------------------------------------------
@@ -55,6 +57,16 @@ _STUBS = [
 
 
 def _load_save_load_actions_module():
+    # Importing a submodule also sets it as an attribute of its parent package;
+    # remember those attributes so the stubs do not stay reachable through them.
+    parent_attributes = {}
+    for name in _STUBS + ["app.ui.widgets.actions.save_load_actions"]:
+        if "." not in name:
+            continue
+        parent_name, attribute = name.rsplit(".", 1)
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            parent_attributes[(parent, attribute)] = getattr(parent, attribute, None)
     original_modules = {stub_name: sys.modules.get(stub_name) for stub_name in _STUBS}
     original_save_load_actions = sys.modules.pop(
         "app.ui.widgets.actions.save_load_actions", None
@@ -88,6 +100,13 @@ def _load_save_load_actions_module():
             )
         else:
             sys.modules.pop("app.ui.widgets.actions.save_load_actions", None)
+
+    for (parent, attribute), original in parent_attributes.items():
+        if original is None:
+            if hasattr(parent, attribute):
+                delattr(parent, attribute)
+        else:
+            setattr(parent, attribute, original)
 
     # These tests validate serialization/window-state behavior, not Qt UI display.
     module.common_widget_actions.create_and_show_toast_message = MagicMock()

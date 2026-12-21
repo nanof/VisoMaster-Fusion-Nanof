@@ -8520,10 +8520,39 @@ class VideoProcessor(QObject):
         finally:
             shutil.rmtree(temp_audio_dir, ignore_errors=True)
 
+    def _auto_save_workspace_for_output(self, final_file_path: str) -> None:
+        """Save the workspace next to a finished recording, and last_workspace."""
+        if not final_file_path:
+            return
+
+        if self.main_window.control.get("AutoSaveWorkspaceToggle"):
+            try:
+                save_load_actions.save_current_workspace(
+                    self.main_window, f"{final_file_path}.json"
+                )
+            except Exception as e:
+                print(f"[WARN] Failed to auto-save workspace after recording: {e}")
+
+        if self.main_window.control.get("AutoSaveLastWorkspaceToggle"):
+            try:
+                last_path = getattr(
+                    self.main_window,
+                    "last_workspace_path",
+                    self.main_window.project_root_path / "last_workspace.json",
+                )
+                save_load_actions.save_current_workspace(
+                    self.main_window, str(last_path)
+                )
+            except Exception as e:
+                print(
+                    f"[WARN] Failed to auto-save last_workspace.json after recording: {e}"
+                )
+
     def _finalize_default_style_recording(self):
         """Finalizes a successful default-style recording (adds audio, cleans up)."""
         print("[INFO] Finalizing default-style recording...")
         temp_audio_dir: str | None = None
+        saved_output_path = ""
 
         # Check if processing stopped due to error limit
         if self.stopped_by_error_limit:
@@ -8658,9 +8687,17 @@ class VideoProcessor(QObject):
                     output_file_name,
                 )
 
+                # Per-embedding recordings resolve a sub-folder at start.
+                output_folder = (
+                    str(getattr(self, "active_output_folder", "") or "").strip()
+                    or str(
+                        self.main_window.control.get("OutputMediaFolder", "")
+                    ).strip()
+                )
+
                 final_file_path = misc_helpers.get_output_file_path(
                     self.media_path,
-                    self.main_window.control["OutputMediaFolder"],
+                    output_folder,
                     job_name=job_name,
                     use_job_name_for_output=use_job_name,
                     output_file_name=output_file_name,
@@ -8802,6 +8839,7 @@ class VideoProcessor(QObject):
                         "Video Saved",
                         f"Saved video to file: {final_file_path}",
                     )
+                    saved_output_path = final_file_path
                     self._apply_post_record_minterpolate_if_enabled(final_file_path)
                 except Exception as e:
                     print(f"[ERROR] Audio merge failed: {e}")
@@ -8820,6 +8858,7 @@ class VideoProcessor(QObject):
                                 "Video Saved",
                                 f"Saved video to file (without audio): {final_file_path}",
                             )
+                            saved_output_path = final_file_path
                             self._apply_post_record_minterpolate_if_enabled(
                                 final_file_path
                             )
@@ -8857,33 +8896,9 @@ class VideoProcessor(QObject):
                 num_frames_processed = 0
             self._log_processing_summary(processing_time_sec, num_frames_processed)
 
-            # AutoSave workspace if enabled
-            if self.main_window.control.get("AutoSaveWorkspaceToggle"):
-                json_file_path = misc_helpers.get_output_file_path(
-                    self.media_path, self.main_window.control["OutputMediaFolder"]
-                )
-                json_file_path += ".json"
-                try:
-                    save_load_actions.save_current_workspace(
-                        self.main_window, json_file_path
-                    )
-                except Exception as e:
-                    print(f"[WARN] Failed to auto-save workspace after recording: {e}")
-
-            if self.main_window.control.get("AutoSaveLastWorkspaceToggle"):
-                try:
-                    last_path = getattr(
-                        self.main_window,
-                        "last_workspace_path",
-                        self.main_window.project_root_path / "last_workspace.json",
-                    )
-                    save_load_actions.save_current_workspace(
-                        self.main_window, str(last_path)
-                    )
-                except Exception as e:
-                    print(
-                        f"[WARN] Failed to auto-save last_workspace.json after recording: {e}"
-                    )
+            # AutoSave the workspace next to the saved video, if any.
+            if saved_output_path:
+                self._auto_save_workspace_for_output(saved_output_path)
 
             # 8b. Reopen media capture AFTER FFmpeg audio merge.
             if self.file_type == "video" and self.media_path:
@@ -9625,6 +9640,7 @@ class VideoProcessor(QObject):
             )  # Use the new helper
 
             if concatenation_successful:
+                self._auto_save_workspace_for_output(final_file_path)
                 print(
                     f"[INFO] Total segment processing and concatenation finished in {formatted_duration}"
                 )

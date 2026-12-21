@@ -1,5 +1,8 @@
 from types import SimpleNamespace
 
+# Import common_actions first, as the app does: importing control_actions first
+# hits the import cycle through settings_layout_data.
+import app.ui.widgets.actions.common_actions  # noqa: F401
 from app.ui.widgets.actions.control_actions import handle_ff_auto_quality_toggle
 
 

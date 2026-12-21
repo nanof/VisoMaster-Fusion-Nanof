@@ -3,6 +3,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+# Import common_actions first, as the app does: importing control_actions first
+# hits the import cycle through settings_layout_data.
+import app.ui.widgets.actions.common_actions  # noqa: F401
 from app.ui.widgets.actions import control_actions
 
 

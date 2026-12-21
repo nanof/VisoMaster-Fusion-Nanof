@@ -1757,6 +1757,7 @@ def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
             blockSignals=lambda *_args, **_kwargs: None,
             setMaximum=lambda *_args, **_kwargs: None,
             setValue=lambda *_args, **_kwargs: None,
+            rangeChanged=SimpleNamespace(emit=lambda *_args: None),
         ),
         loading_new_media=False,
     )
@@ -1768,6 +1769,7 @@ def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
         media_capture=None,
         reset_related_widgets_and_values=lambda: None,
         _restore_pre_click_checked_state=lambda: None,
+        _toggle_timeline_visibility=lambda *_args, **_kwargs: None,
     )
 
     monkeypatch.setattr(
@@ -1799,6 +1801,20 @@ def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.common_widget_actions.refresh_frame",
         lambda *_args, **kwargs: refresh_calls.append(kwargs),
+    )
+
+    # Window title, lip-sync audio and metadata label are not what this test checks.
+    monkeypatch.setattr(
+        "app.ui.widgets.actions.list_view_actions.apply_main_window_title_for_selected_media",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "app.ui.widgets.actions.control_actions.refresh_musetalk_audio_for_media",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "app.ui.widgets.widget_components.graphics_view_actions.update_preview_media_metadata",
+        lambda *_args, **_kwargs: None,
     )
 
     widget_components.TargetMediaCardButton.load_media(card)
@@ -1911,26 +1927,21 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
     target_face_button = SimpleNamespace(
         main_window=_make_scan_main_window(keep_controls=True),
         get_display_label=lambda: "Face 1",
+        get_assigned_source_counts=lambda: (1, 0),
         mapToGlobal=lambda point: point,
-        popMenu=None,
-    )
-
-    def create_context_menu():
-        target_face_button.face_header_action = _DummyButton("Face 1")
-        target_face_button.parameters_copy_action = _DummyButton("Copy Parameters")
-        target_face_button.parameters_paste_action = _DummyButton(
-            "Apply Copied Parameters"
-        )
-        target_face_button.save_parameters_action = _DummyButton(
-            "Save Current Parameters and Settings"
-        )
-        target_face_button.load_parameters_action = _DummyButton("Load Parameters")
-        target_face_button.load_parameters_and_settings_action = _DummyButton(
+        face_header_action=_DummyButton("Face 1"),
+        parameters_copy_action=_DummyButton("Copy Parameters"),
+        parameters_paste_action=_DummyButton("Apply Copied Parameters"),
+        save_parameters_action=_DummyButton("Save Current Parameters and Settings"),
+        load_parameters_action=_DummyButton("Load Parameters"),
+        load_parameters_and_settings_action=_DummyButton(
             "Load Parameters and Settings"
-        )
-        target_face_button.small_thumbnails_action = _DummyButton("Small Thumbnails")
-        target_face_button.large_thumbnails_action = _DummyButton("Large Thumbnails")
-        target_face_button.remove_action = _DummyButton("Remove from List")
+        ),
+        small_thumbnails_action=_DummyButton("Small Thumbnails"),
+        large_thumbnails_action=_DummyButton("Large Thumbnails"),
+        clear_swap_sources_action=_DummyButton("Clear Swap Sources"),
+        remove_action=_DummyButton("Remove from List"),
+    )
 
     def exec_context_menu(point):
         menu_exec_calls.append(point)
@@ -1941,18 +1952,12 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
                 "save_parameters": target_face_button.save_parameters_action.enabled,
                 "load_parameters": target_face_button.load_parameters_action.enabled,
                 "load_parameters_and_settings": target_face_button.load_parameters_and_settings_action.enabled,
+                "clear_swap_sources": target_face_button.clear_swap_sources_action.enabled,
                 "remove": target_face_button.remove_action.enabled,
             }
         )
 
-    def release_context_menu(*action_attrs):
-        for attr in action_attrs:
-            setattr(target_face_button, attr, None)
-        target_face_button.popMenu = None
-
-    target_face_button.create_context_menu = create_context_menu
-    target_face_button._exec_context_menu = exec_context_menu
-    target_face_button._release_context_menu = release_context_menu
+    target_face_button.popMenu = SimpleNamespace(exec_=exec_context_menu)
     target_face_button.main_window.scan_issue_worker = object()
 
     widget_components.TargetFaceCardButton.on_context_menu(target_face_button, 12)
@@ -1963,10 +1968,10 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
         "save_parameters": True,
         "load_parameters": False,
         "load_parameters_and_settings": False,
+        "clear_swap_sources": False,
         "remove": False,
     }
     assert menu_exec_calls == [12]
-    assert target_face_button.remove_action is None
 
     target_face_button.main_window.scan_issue_worker = None
     target_face_button.main_window.scan_issue_ui_state = {}
@@ -1979,10 +1984,10 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
         "save_parameters": True,
         "load_parameters": True,
         "load_parameters_and_settings": True,
+        "clear_swap_sources": True,
         "remove": True,
     }
     assert menu_exec_calls == [12, 34]
-    assert target_face_button.remove_action is None
 
 
 def test_target_face_refresh_display_label_does_not_require_context_menu():

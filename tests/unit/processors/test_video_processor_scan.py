@@ -574,15 +574,16 @@ def test_scan_issue_frames_filters_scan_state_before_detection():
         default_parameters=SimpleNamespace(data={"SimilarityThresholdSlider": 50}),
         models_processor=SimpleNamespace(device="cpu"),
     )
-    sd = _setup_sequential_detector(processor)
+    _setup_sequential_detector(processor)
     processor._get_target_input_height = lambda: 256
 
+    # This branch runs detection in VideoProcessor._run_sequential_detection.
     def fake_run(
         frame_rgb=None,
         local_control_for_worker=None,
         local_params_for_worker=None,
-        is_master_edit_active=False,
         frame_tensor=None,
+        *,
         detector_control_override=None,
         frame_number=-1,
         **_kwargs,
@@ -603,7 +604,7 @@ def test_scan_issue_frames_filters_scan_state_before_detection():
         ),
         patch("app.processors.video_processor.misc_helpers.seek_frame"),
         patch("app.processors.video_processor.misc_helpers.release_capture"),
-        patch.object(sd, "run", side_effect=fake_run),
+        patch.object(processor, "_run_sequential_detection", side_effect=fake_run),
     ):
         result = processor.scan_issue_frames(
             scan_ranges=[(0, 0)],

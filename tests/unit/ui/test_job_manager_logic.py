@@ -8,59 +8,19 @@ Targets:
   - _validate_job_data_for_loading()   — wrapper around the above
   - list_jobs()                        — directory scanning
 
-All PySide6, Qt, send2trash, and UI imports are stubbed.
+The real modules are imported: stubbing PySide6 in sys.modules broke the
+Qt imports that job_manager_actions pulls in and crashed the interpreter.
 """
 
 from __future__ import annotations
 
-import sys
 import copy
 from unittest.mock import MagicMock
 from pathlib import Path
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Stub heavy imports
-# ---------------------------------------------------------------------------
-
-
-def _stub(name: str) -> MagicMock:
-    m = MagicMock()
-    m.__name__ = name
-    m.__spec__ = None
-    return m
-
-
-_STUBS = [
-    "PySide6",
-    "PySide6.QtWidgets",
-    "PySide6.QtCore",
-    "PySide6.QtGui",
-    "PySide6.QtWidgets.QMessageBox",
-    "send2trash",
-    "app.ui.widgets.widget_components",
-    # Stub only the leaf action modules that job_manager_actions.py actually imports.
-    # Do NOT stub the parent package ("app.ui.widgets.actions") — it's a namespace
-    # package and stubbing it prevents sibling test files from resolving real submodules.
-    # Do NOT stub save_load_actions or filter_actions — job_manager_actions.py doesn't
-    # import them, and stubbing them here corrupts later test files that DO need them.
-    "app.ui.widgets.actions.common_actions",
-    "app.ui.widgets.actions.card_actions",
-    "app.ui.widgets.actions.list_view_actions",
-    "app.ui.widgets.actions.video_control_actions",
-    "app.ui.widgets.actions.layout_actions",
-    "app.ui.widgets.ui_workers",
-    "app.helpers.typing_helper",
-]
-for _s in _STUBS:
-    if _s not in sys.modules:
-        sys.modules[_s] = _stub(_s)
-
-from app.helpers.miscellaneous import ParametersDict  # noqa: E402
-
-# Import must happen AFTER stubs so the module-level `jobs_dir = ...` line
-# runs with a mocked environment.  We patch it to a temp location below.
+from app.helpers.miscellaneous import ParametersDict
 
 
 # ---------------------------------------------------------------------------

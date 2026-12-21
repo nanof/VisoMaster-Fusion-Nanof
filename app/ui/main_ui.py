@@ -879,20 +879,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         # Helper to set visibility for a widget and its associated label and reset button
         def set_widget_visibility(widget_instance, is_visible):
+            # Hide the whole row, so a hidden slider leaves no empty gap.
             if widget_instance:
-                widget_instance.setVisible(is_visible)
-                if (
-                    hasattr(widget_instance, "label_widget")
-                    and widget_instance.label_widget
-                ):
-                    widget_instance.label_widget.setVisible(is_visible)
-                if (
-                    hasattr(widget_instance, "reset_default_button")
-                    and widget_instance.reset_default_button
-                ):
-                    widget_instance.reset_default_button.setVisible(is_visible)
-                if hasattr(widget_instance, "line_edit") and widget_instance.line_edit:
-                    widget_instance.line_edit.setVisible(is_visible)
+                common_widget_actions.set_parameter_row_visibility(
+                    widget_instance, is_visible
+                )
 
         # Set visibility for Single Step controls
         is_single_step_mode = current_mode == DENOISER_MODE_SINGLE_STEP
@@ -1242,7 +1233,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def keyPressEvent(self, event):
         match event.key():
             case QtCore.Qt.Key_Escape:
-                if self.isFullScreen():
+                # Theatre mode that went fullscreen leaves both at once.
+                if getattr(self, "is_theatre_mode", False) and self.control.get(
+                    "TheatreModeUsesFullscreenToggle", False
+                ):
+                    video_control_actions.toggle_theatre_mode(self)
+                elif self.isFullScreen():
                     video_control_actions.view_fullscreen(self)
                 elif getattr(self, "is_theatre_mode", False):
                     video_control_actions.toggle_theatre_mode(self)

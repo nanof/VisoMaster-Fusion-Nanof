@@ -4,9 +4,14 @@ import importlib
 import os
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+
+# Import before the fixture stubs the app.helpers package: once it is stubbed,
+# the real submodule can no longer be imported.
+import app.helpers.swap_all_match  # noqa: F401
 
 
 def _stub(name: str) -> MagicMock:
@@ -117,6 +122,7 @@ def video_actions_env():
             view_fullscreen=video_control_actions.view_fullscreen,
             toggle_theatre_mode=video_control_actions.toggle_theatre_mode,
             record_video=video_control_actions.record_video,
+            process_batch_images=video_control_actions.process_batch_images,
             disable_compare_preview_modes_for_recording=(
                 video_control_actions._disable_compare_preview_modes_for_recording
             ),
@@ -1755,8 +1761,8 @@ def test_reshuffle_random_target_match_resets_when_random_mode_on(
         fake_preview,
     )
 
-    # Ensure real helper module is importable (env stubs app.helpers).
-    import app.helpers.swap_all_match as swap_all_match
+    # The real helper module, imported at the top of this file.
+    swap_all_match = __import__("sys").modules["app.helpers.swap_all_match"]
 
     monkeypatch.setitem(
         __import__("sys").modules, "app.helpers.swap_all_match", swap_all_match

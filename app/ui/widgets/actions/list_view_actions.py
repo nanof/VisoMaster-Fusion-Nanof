@@ -1721,7 +1721,12 @@ def load_target_webcams(
     if video_control_actions.is_issue_scan_active(main_window):
         video_control_actions._mark_pending_target_media_refresh(main_window)
         return
-    if main_window.filterWebcamsCheckBox.isChecked():
+    if filter_actions._get_target_video_filter_checked(
+        main_window,
+        "targetVideosFilterWebcamsAction",
+        "targetVideosFilterWebcamsCheckBox",
+        False,
+    ):
         main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
             main_window=main_window, webcam_mode=True
         )

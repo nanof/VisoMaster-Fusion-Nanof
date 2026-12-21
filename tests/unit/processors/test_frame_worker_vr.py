@@ -359,9 +359,9 @@ def test_empty_bboxes_returns_original(mock_main_window, small_equirect):
         mock_ec.height = small_equirect.shape[0]
         mock_ec.width = small_equirect.shape[1]
 
-        with patch.object(
-            frame_worker_module,
-            "EquirectangularConverter",
+        # frame_worker imports the converters from vr_utils when it runs.
+        with patch(
+            "app.helpers.vr_utils.EquirectangularConverter",
             return_value=mock_ec,
         ):
             result = worker._process_frame_vr180(
@@ -410,12 +410,11 @@ def test_no_crops_skips_perspective_converter(mock_main_window, small_equirect):
         worker = _make_worker(mock_main_window)
 
         with (
-            patch.object(
-                frame_worker_module,
-                "EquirectangularConverter",
+            patch(
+                "app.helpers.vr_utils.EquirectangularConverter",
                 return_value=mock_ec,
             ),
-            patch.object(frame_worker_module, "PerspectiveConverter") as mock_pc_cls,
+            patch("app.helpers.vr_utils.PerspectiveConverter") as mock_pc_cls,
         ):
             worker._process_frame_vr180(
                 img_numpy_rgb_uint8=small_equirect,
