@@ -11,7 +11,7 @@ avoids ghosting while removing texture shimmer and edge flicker.
 from __future__ import annotations
 
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional, Sequence
 
 import cv2
@@ -33,6 +33,8 @@ NormBox = Sequence[float]  # (x1, y1, x2, y2) as fractions of the frame size
 
 
 class FaceAntiFlicker:
+    """Not thread-safe: call it from one thread at a time (one ordered executor)."""
+
     def __init__(self) -> None:
         self._local = threading.local()
         self._pool: Optional[ThreadPoolExecutor] = None
@@ -55,6 +57,15 @@ class FaceAntiFlicker:
             self._local.dis = dis
         return dis
 
+    def _map(self, fn, items: list) -> list:
+        if len(items) <= 1:
+            return [fn(i) for i in items]
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(
+                max_workers=4, thread_name_prefix="AntiFlicker"
+            )
+        return list(self._pool.map(fn, items))
+
     def apply(
         self,
         frame: np.ndarray,
@@ -70,10 +81,12 @@ class FaceAntiFlicker:
         cut the state restarts from this frame. A face that appears or is missed is
         not a restart: the previous frame is whole, and the photometric gate shuts
         wherever the previous content does not match.
+
         """
         if strength <= 0 or boxes is None or frame.ndim != 3:
             self.reset()
             return frame
+        w_max = MAX_WEIGHT * min(float(strength), 100.0) / 100.0
         prev = self._prev
         if (
             prev is None
@@ -87,7 +100,6 @@ class FaceAntiFlicker:
             return frame
 
         h, w = frame.shape[:2]
-        w_max = MAX_WEIGHT * min(float(strength), 100.0) / 100.0
         regions = [r for r in (_expanded_region(b, w, h) for b in boxes) if r]
 
         def _one(region) -> np.ndarray:
@@ -98,43 +110,25 @@ class FaceAntiFlicker:
 
         # OpenCV releases the GIL, so faces run in parallel. All regions are read
         # before any is written, so overlapping faces see the unsmoothed frame.
-        if len(regions) > 1:
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(
-                    max_workers=4, thread_name_prefix="AntiFlicker"
-                )
-            results = list(self._pool.map(_one, regions))
-        else:
-            results = [_one(r) for r in regions]
+        results = self._map(_one, regions)
         # In place: saves a full-frame copy (25 MB at 4K) per displayed frame.
-        out = frame
         for (x1, y1, x2, y2, _inner), res in zip(regions, results):
-            out[y1:y2, x1:x2] = res
+            frame[y1:y2, x1:x2] = res
 
         # Recursive: the next frame is compared with this smoothed output.
-        self._remember(out, frame_number)
-        return out
+        self._remember(frame, frame_number)
+        return frame
 
-    def _smooth_region(
+    def _flow_and_weight(
         self,
-        cur: np.ndarray,
-        prev: np.ndarray,
+        g_cur: np.ndarray,
+        g_prev: np.ndarray,
         inner: tuple[float, float, float, float],
+        scale: float,
         w_max: float,
-    ) -> np.ndarray:
-        ch, cw = cur.shape[:2]
-        scale = min(1.0, FLOW_MAX_SIDE / float(max(ch, cw)))
-        sw, sh = max(8, int(round(cw * scale))), max(8, int(round(ch * scale)))
-        g_cur = cv2.resize(
-            cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY),
-            (sw, sh),
-            interpolation=cv2.INTER_AREA,
-        )
-        g_prev = cv2.resize(
-            cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY),
-            (sw, sh),
-            interpolation=cv2.INTER_AREA,
-        )
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Flow (current -> previous) and blend weight, both at flow resolution."""
+        sh, sw = g_cur.shape[:2]
         # flow(x): where pixel x of the current crop was in the previous crop.
         flow = self._flow().calc(g_cur, g_prev, None)
 
@@ -157,10 +151,29 @@ class FaceAntiFlicker:
         weight = (w_max * np.exp(-delta / SIGMA)) * _feather(
             (sh, sw), tuple(v * scale for v in inner)
         )
-        weight = cv2.resize(
-            weight.astype(np.float32), (cw, ch), interpolation=cv2.INTER_LINEAR
-        )
+        return flow, weight.astype(np.float32)
 
+    def _smooth_region(
+        self,
+        cur: np.ndarray,
+        prev: np.ndarray,
+        inner: tuple[float, float, float, float],
+        w_max: float,
+    ) -> np.ndarray:
+        ch, cw = cur.shape[:2]
+        scale, sw, sh = _flow_size(cw, ch)
+        g_cur = cv2.resize(
+            cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY),
+            (sw, sh),
+            interpolation=cv2.INTER_AREA,
+        )
+        g_prev = cv2.resize(
+            cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY),
+            (sw, sh),
+            interpolation=cv2.INTER_AREA,
+        )
+        flow, weight = self._flow_and_weight(g_cur, g_prev, inner, scale, w_max)
+        weight = cv2.resize(weight, (cw, ch), interpolation=cv2.INTER_LINEAR)
         flow = cv2.resize(flow, (cw, ch), interpolation=cv2.INTER_LINEAR)
         gx, gy = _grid(cw, ch)
         warped = cv2.remap(
@@ -171,6 +184,86 @@ class FaceAntiFlicker:
             borderMode=cv2.BORDER_REPLICATE,
         )
         return cv2.blendLinear(warped, cur, weight, 1.0 - weight)
+
+
+class OrderedAntiFlicker:
+    """Runs a FaceAntiFlicker on one background thread, in frame order, ahead of
+    display, so its cost leaves the display thread.
+
+    Frame n can only be smoothed once n-1 is, so work goes through a single
+    worker thread. The display thread calls :meth:`result` for the frame it is
+    about to show; :meth:`prefetch` starts the next frames as soon as they are
+    buffered. :meth:`invalidate` (seek, flush, settings off) drops queued work:
+    stale jobs see an old generation and do nothing.
+    """
+
+    MAX_AHEAD = 3
+
+    def __init__(self, antiflicker: Optional[FaceAntiFlicker] = None) -> None:
+        self.antiflicker = antiflicker or FaceAntiFlicker()
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="AntiFlickerOrdered"
+        )
+        self._generation = 0
+        self._futures: dict[int, Future] = {}
+        self._next: Optional[int] = None
+
+    @property
+    def running(self) -> bool:
+        """True while a sequence of frames is being smoothed."""
+        return self._next is not None
+
+    @property
+    def next_frame(self) -> Optional[int]:
+        """Frame that may be prefetched next, or None outside a running sequence."""
+        if self._next is None or len(self._futures) >= self.MAX_AHEAD:
+            return None
+        return self._next
+
+    def invalidate(self) -> None:
+        self._generation += 1
+        self._futures.clear()
+        self._next = None
+        self._executor.submit(self.antiflicker.reset)
+
+    def _job(self, generation: int, frame, fn, boxes, strength):
+        if generation != self._generation:
+            return None
+        return self.antiflicker.apply(frame, fn, boxes, strength)
+
+    def submit(self, fn: int, frame: np.ndarray, boxes, strength) -> Future:
+        """Queue frame ``fn``; ``frame`` is written in place by the worker."""
+        fut = self._executor.submit(
+            self._job, self._generation, frame, fn, boxes, strength
+        )
+        self._futures[fn] = fut
+        self._next = fn + 1
+        return fut
+
+    def result(self, fn: int, frame: np.ndarray, boxes, strength) -> np.ndarray:
+        """Smoothed frame ``fn``, from the prefetched job or computed now.
+
+        Blocks until the job is done: the worker writes into the frame, which is
+        about to be shown and recorded, so it must never be returned half-written.
+        """
+        for k in [k for k in self._futures if k < fn]:
+            # Skipped by the display; their jobs still run and keep the state
+            # consecutive, or the gap resets it.
+            self._futures.pop(k)
+        fut = self._futures.pop(fn, None)
+        if fut is None:
+            if self._futures or (self._next is not None and fn != self._next):
+                # A jump (e.g. back to an earlier frame): queued work is stale.
+                self.invalidate()
+            fut = self.submit(fn, frame, boxes, strength)
+            self._futures.pop(fn, None)
+        out = fut.result()
+        return frame if out is None else out
+
+
+def _flow_size(cw: int, ch: int) -> tuple[float, int, int]:
+    scale = min(1.0, FLOW_MAX_SIDE / float(max(ch, cw)))
+    return scale, max(8, int(round(cw * scale))), max(8, int(round(ch * scale)))
 
 
 _GRID_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}

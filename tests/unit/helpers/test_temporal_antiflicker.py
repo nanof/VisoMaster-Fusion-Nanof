@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
-from app.helpers.temporal_antiflicker import FaceAntiFlicker
+from app.helpers.temporal_antiflicker import FaceAntiFlicker, OrderedAntiFlicker
 
 H, W = 240, 320
 BOX = (0.25, 0.25, 0.75, 0.75)  # 80..240 x 60..180 pixels
@@ -92,7 +92,9 @@ def test_drawing_on_a_returned_frame_does_not_change_the_state():
     assert np.array_equal(_apply(af2, c, 3, [BOX]), reference)
 
 
-def _vp(enabled: bool):
+def _vp(enabled: bool, frames=None):
+    from types import MethodType
+
     from app.processors.video_processor import VideoProcessor
 
     vp = SimpleNamespace(
@@ -100,12 +102,19 @@ def _vp(enabled: bool):
             control={
                 "FaceAntiFlickerEnableToggle": enabled,
                 "FaceAntiFlickerStrengthSlider": 100,
-            }
+            },
         ),
         file_type="video",
         frame_face_boxes={},
-        _face_antiflicker=FaceAntiFlicker(),
+        frames_to_display=dict(frames or {}),
+        _face_antiflicker=OrderedAntiFlicker(),
     )
+    for name in (
+        "_face_antiflicker_strength",
+        "_face_antiflicker_can_prefetch",
+        "_prefetch_face_antiflicker",
+    ):
+        setattr(vp, name, MethodType(getattr(VideoProcessor, name), vp))
     return vp, VideoProcessor._apply_face_antiflicker
 
 
@@ -126,3 +135,60 @@ def test_display_hook_off_leaves_frames_alone():
     vp.frame_face_boxes.update({1: [BOX], 2: [BOX]})
     hook(vp, a.copy(), 1)
     assert np.array_equal(hook(vp, b.copy(), 2), b)
+
+
+def test_prefetched_frames_match_frames_computed_on_display():
+    frames = {k: _scene(k) for k in range(1, 7)}
+
+    reference = FaceAntiFlicker()
+    expected = {k: reference.apply(f.copy(), k, [BOX], 100) for k, f in frames.items()}
+
+    # Frames 2.. are buffered before display: they are smoothed ahead.
+    vp, hook = _vp(True, {k: f.copy() for k, f in frames.items() if k > 1})
+    vp.frame_face_boxes.update({k: [BOX] for k in frames})
+    first = hook(vp, frames[1].copy(), 1)
+    assert set(vp._face_antiflicker._futures) == {2, 3, 4}  # MAX_AHEAD ahead
+    outs = {1: first}
+    for k in range(2, 7):
+        outs[k] = hook(vp, vp.frames_to_display.pop(k), k)
+    for k in frames:
+        assert np.array_equal(outs[k], expected[k]), k
+
+
+def test_invalidate_drops_queued_work():
+    import threading
+
+    gate = threading.Event()
+    calls = []
+
+    class _Slow:
+        def apply(self, frame, fn, boxes, strength):
+            gate.wait(5)
+            calls.append(fn)
+            return frame
+
+        def reset(self):
+            calls.append("reset")
+
+    pipe = OrderedAntiFlicker(_Slow())
+    pipe.submit(1, _scene(1), [BOX], 100)
+    pipe.submit(2, _scene(2), [BOX], 100)
+    pipe.invalidate()  # seek: frames 1-2 are stale
+    assert not pipe.running and pipe.next_frame is None
+    gate.set()
+    out = pipe.result(10, _scene(10), [BOX], 100)
+    assert out is not None
+    assert calls == [1, "reset", 10]  # 1 was already running; 2 was dropped
+
+
+def test_a_jump_back_drops_work_queued_ahead():
+    frames = {k: _scene(k) for k in range(1, 8)}
+    vp, hook = _vp(True, {k: f.copy() for k, f in frames.items() if k > 5})
+    vp.frame_face_boxes.update({k: [BOX] for k in frames})
+    hook(vp, frames[5].copy(), 5)
+    assert set(vp._face_antiflicker._futures) == {6, 7}
+    vp.frames_to_display.clear()  # seek back to frame 1 without a flush
+    out = hook(vp, frames[1].copy(), 1)
+    assert np.array_equal(out, frames[1])  # restart, not a blend with frame 7
+    assert vp._face_antiflicker._futures == {}
+    assert vp._face_antiflicker.next_frame == 2
