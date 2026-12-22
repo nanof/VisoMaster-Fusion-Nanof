@@ -192,6 +192,28 @@ def _target_media_filter_checkbox(
     return checkbox.isChecked()
 
 
+def _restored_target_media_filter_states(window_state: dict) -> dict:
+    """Target media filter checkbox states to restore from a saved workspace."""
+    states = {
+        key: bool(window_state.get(key, default))
+        for key, default in (
+            ("filterImagesCheckBox", True),
+            ("filterVideosCheckBox", True),
+            ("filterWebcamsCheckBox", False),
+        )
+    }
+    if not (states["filterImagesCheckBox"] or states["filterVideosCheckBox"]):
+        # Older builds ignored these boxes, so workspaces may have saved both off
+        # by accident; restoring that would hide every file in the list.
+        print(
+            "[INFO] Workspace had the Images and Videos filters both off; "
+            "turning them back on."
+        )
+        states["filterImagesCheckBox"] = True
+        states["filterVideosCheckBox"] = True
+    return states
+
+
 def scrub_removed_settings_from_markers(markers: dict | None) -> dict:
     if not markers:
         return {}
@@ -1158,6 +1180,7 @@ def load_saved_workspace(
                 else:
                     checkbox.setChecked(checked)
 
+            filter_states = _restored_target_media_filter_states(window_state)
             for checkbox_name, state_key, legacy_name, default_checked in (
                 (
                     "targetVideosFilterImagesCheckBox",
@@ -1184,7 +1207,7 @@ def load_saved_workspace(
                 if checkbox is not None:
                     restore_checkbox_without_emitting_signals(
                         checkbox,
-                        window_state.get(state_key, default_checked),
+                        filter_states.get(state_key, default_checked),
                     )
             list_view_actions.set_target_media_sort_mode(
                 main_window,

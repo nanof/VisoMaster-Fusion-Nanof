@@ -988,3 +988,20 @@ def test_save_workspace_theatre_does_not_serialize_theatre_active_flag(tmp_path)
     saved = _read_saved_workspace(save_path)
     assert "is_theatre_mode" not in saved
     assert "is_theatre_mode" not in saved["window_state_data"]
+
+
+def test_restored_filters_never_hide_both_images_and_videos():
+    restore = save_load_actions._restored_target_media_filter_states
+    assert restore({}) == {
+        "filterImagesCheckBox": True,
+        "filterVideosCheckBox": True,
+        "filterWebcamsCheckBox": False,
+    }
+    # Saved by builds that ignored the boxes: both off would empty the list.
+    both_off = restore({"filterImagesCheckBox": False, "filterVideosCheckBox": False})
+    assert both_off["filterImagesCheckBox"] and both_off["filterVideosCheckBox"]
+    # One of them off is a real choice and is kept.
+    only_videos = restore({"filterImagesCheckBox": False, "filterVideosCheckBox": True})
+    assert only_videos["filterImagesCheckBox"] is False
+    assert only_videos["filterVideosCheckBox"] is True
+
