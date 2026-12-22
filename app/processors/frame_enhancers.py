@@ -131,16 +131,22 @@ class FrameEnhancers:
         img1_bgr: np.ndarray,
         timestep: float = 0.5,
         model_key: str | None = None,
+        strict: bool = False,
     ) -> np.ndarray:
         """
         One RIFE forward between two BGR uint8 HWC frames (same shape). Pads to /32.
-        Falls back to 50% linear blend if the model is missing or run fails.
+        Falls back to 50% linear blend if the model is missing or run fails, unless
+        ``strict`` (export): then it raises, so a file is never written half-blended.
         """
         if (
             img0_bgr.shape != img1_bgr.shape
             or img0_bgr.dtype != np.uint8
             or img1_bgr.dtype != np.uint8
         ):
+            if strict:
+                raise ValueError(
+                    "RIFE interpolation needs two uint8 frames of one shape"
+                )
             return img1_bgr
         h0, w0 = int(img0_bgr.shape[0]), int(img0_bgr.shape[1])
         mk = model_key or RIFE_PREVIEW_MODEL_NAME
@@ -156,6 +162,8 @@ class FrameEnhancers:
                 self.current_rife_preview_model = mk
             ort_session = self.models_processor.get_onnx_session(mk)
         if not ort_session:
+            if strict:
+                raise RuntimeError(f"RIFE model {mk} could not be loaded")
             return (
                 img0_bgr.astype(np.float32) * 0.5 + img1_bgr.astype(np.float32) * 0.5
             ).astype(np.uint8)
@@ -259,6 +267,8 @@ class FrameEnhancers:
             out_crop = out_t[:, :, :h0, :w0]
             return self._rgb01_nchw_to_bgr_hwc_uint8(out_crop)
         except Exception as e:
+            if strict:
+                raise
             print(
                 f"[WARN] RIFE preview interpolation failed, using blend fallback: {e}"
             )

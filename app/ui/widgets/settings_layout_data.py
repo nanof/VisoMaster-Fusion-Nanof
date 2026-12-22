@@ -1271,11 +1271,24 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         },
         "PostRecordFrameGenEnableToggle": {
             "level": 1,
-            "label": "Post-record frame generation (FFmpeg minterpolate)",
+            "label": "Post-record frame generation",
             "default": False,
-            "help": "After the final file is written, run a second FFmpeg pass with the minterpolate "
-            "filter to increase frame rate (motion-compensated). Re-encodes video with libx264 (yuv420p); "
-            "audio is copied. Slower; HDR/10-bit masters may need this off. Preview/virtual cam unchanged.",
+            "help": "After the final file is written, raise its frame rate with a second pass "
+            "(method below). Audio is copied and the duration is unchanged. Preview/virtual cam unchanged.",
+        },
+        "PostRecordFrameGenMethodSelection": {
+            "level": 2,
+            "label": "Frame-gen method",
+            "options": ["FFmpeg minterpolate", "RIFE (GPU)"],
+            "default": "FFmpeg minterpolate",
+            "parentToggle": "PostRecordFrameGenEnableToggle",
+            "requiredToggleValue": True,
+            "help": "FFmpeg minterpolate: motion estimation on the CPU, re-encodes with libx264 and "
+            "blocks the app while it runs. RIFE (GPU): neural interpolation with the preview's RIFE "
+            "model; similar quality in tests and about 4-6x faster, runs in the background and "
+            "replaces the file when done (re-encodes with hevc_nvenc at the recording quality). "
+            "Needs about 4-5 GB of free VRAM. Skipped for HDR recordings. Scene cuts are repeated, "
+            "not blended.",
         },
         "PostRecordFrameGenFPSMultSelection": {
             "level": 2,

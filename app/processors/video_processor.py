@@ -316,6 +316,8 @@ class VideoProcessor(QObject):
     processing_heartbeat_signal = Signal()  # Emits periodically to show liveness
     # ndarray|None, generation, exception|None — emitted from QThreadPool worker
     neural_rife_preview_async_done = Signal(object, int, object)
+    # (success, message) from the background RIFE post-record pass.
+    post_record_framegen_done = Signal(bool, str)
 
     def __init__(self, main_window: "MainWindow", num_threads=4):
         """
@@ -625,6 +627,9 @@ class VideoProcessor(QObject):
         # --- Signal Connections ---
         self.neural_rife_preview_async_done.connect(
             self._on_neural_rife_async_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.post_record_framegen_done.connect(
+            self._on_post_record_framegen_done, Qt.ConnectionType.QueuedConnection
         )
         self.frame_processed_signal.connect(self.store_frame_to_display)
         self.webcam_frame_processed_signal.connect(self.store_webcam_frame_to_display)
@@ -8124,6 +8129,13 @@ class VideoProcessor(QObject):
             )
             return
 
+        method = str(
+            ctrl.get("PostRecordFrameGenMethodSelection", "FFmpeg minterpolate")
+        )
+        if method.startswith("RIFE"):
+            self._start_rife_post_record_framegen(final_file_path, fps_in, mult)
+            return
+
         fps_out = min(fps_in * float(mult), 120.0)
         if fps_out <= fps_in + 1e-3:
             return
@@ -8196,6 +8208,142 @@ class VideoProcessor(QObject):
                     os.remove(tmp_path)
                 except OSError:
                     pass
+
+    def _rife_framegen_encoder_args(self) -> list[str]:
+        """SDR encoder settings of the recording (hevc_nvenc, quality slider)."""
+        ctrl = self.main_window.control
+        return [
+            "-vf",
+            "scale=in_range=pc:out_range=tv:out_color_matrix=bt709",
+            "-c:v",
+            "hevc_nvenc",
+            "-preset",
+            str(ctrl.get("FFPresetsSDRSelection", "p5")),
+            "-profile:v",
+            "main10",
+            "-cq",
+            str(int(ctrl.get("FFQualitySlider", 20))),
+            "-pix_fmt",
+            "yuv420p10le",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-tag:v",
+            "hvc1",
+        ]
+
+    def _start_rife_post_record_framegen(
+        self, final_file_path: str, fps_in: float, mult: int
+    ) -> None:
+        """
+        Neural frame generation (RIFE) after recording, on a background thread:
+        minutes of GPU work must not freeze the window. The saved video is only
+        replaced once the interpolated file is complete.
+        """
+        from app.helpers import rife_framegen
+
+        ctrl = self.main_window.control
+        if ctrl.get("HDREncodeToggle", False):
+            print(
+                "[WARN] Post-record RIFE frame generation skipped: it re-encodes in SDR "
+                "and would lose the HDR master."
+            )
+            return
+        mult = rife_framegen.capped_multiplier(mult, fps_in)
+        if mult < 2:
+            print(
+                f"[INFO] Post-record RIFE frame generation skipped: {fps_in:.2f} fps "
+                f"has no multiple of at least 2 up to {rife_framegen.MAX_OUTPUT_FPS:.0f} fps."
+            )
+            return
+        metrics = self._probe_source_video_metrics(final_file_path)
+        if not metrics:
+            print(
+                "[WARN] Post-record RIFE frame generation: could not probe the video."
+            )
+            return
+        width, height = int(metrics["width"]), int(metrics["height"])
+        has_audio = self._video_file_has_audio_stream(final_file_path)
+        encoder_args = self._rife_framegen_encoder_args()
+        model_key = "RifePreviewInterp"
+
+        def _worker() -> None:
+            with rife_framegen.EXPORT_LOCK:
+                _run()
+
+        def _run() -> None:
+            src = Path(final_file_path)
+            tmp_path = str(src.parent / f"{src.stem}_rife_{uuid.uuid4().hex[:8]}.mp4")
+            try:
+                mp = self.main_window.models_processor
+                fe = mp.frame_enhancers
+                if not mp.get_onnx_session(model_key) and not mp.load_model(model_key):
+                    # The interpolator would fall back to a 50% blend: worse than nothing.
+                    raise RuntimeError(f"RIFE model {model_key} could not be loaded")
+                total = int(self._probe_video_duration(final_file_path) or 0)
+                total_out = int(total * fps_in) * mult if total else 0
+                next_report = [0.0]
+                t0 = time.perf_counter()
+
+                def _progress(n: int) -> None:
+                    if total_out and n / total_out >= next_report[0]:
+                        print(
+                            f"[INFO] RIFE frame generation: {min(100, 100 * n // total_out)}% "
+                            f"({n}/{total_out} frames, {time.perf_counter() - t0:.0f}s)"
+                        )
+                        next_report[0] += 0.1
+
+                print(
+                    f"[INFO] Post-record frame generation: {fps_in:.4f} -> "
+                    f"{fps_in * mult:.4f} fps ({mult}x) via RIFE..."
+                )
+                written = rife_framegen.run_rife_framegen(
+                    final_file_path,
+                    tmp_path,
+                    width=width,
+                    height=height,
+                    fps_in=fps_in,
+                    mult=mult,
+                    interpolate=lambda a, b, t: fe.run_rife_preview_interpolate(
+                        a, b, t, model_key=model_key, strict=True
+                    ),
+                    video_encoder_args=encoder_args,
+                    has_audio=has_audio,
+                    progress=_progress,
+                )
+                os.replace(tmp_path, final_file_path)
+                msg = (
+                    f"Smoothed to {fps_in * mult:.0f} fps ({written} frames, "
+                    f"{time.perf_counter() - t0:.0f}s): {final_file_path}"
+                )
+                print(f"[INFO] RIFE frame generation finished. {msg}")
+                self.post_record_framegen_done.emit(True, msg)
+            except Exception as e:
+                print(f"[ERROR] RIFE frame generation failed; original kept: {e}")
+                if os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                self.post_record_framegen_done.emit(
+                    False, f"Frame generation failed; the original video was kept. {e}"
+                )
+
+        threading.Thread(
+            target=_worker, name="RifePostRecordFrameGen", daemon=True
+        ).start()
+
+    @Slot(bool, str)
+    def _on_post_record_framegen_done(self, success: bool, message: str) -> None:
+        common_widget_actions.create_and_show_toast_message(
+            self.main_window,
+            "Frame Generation Done" if success else "Frame Generation Failed",
+            message,
+            style_type="success" if success else "warning",
+        )
 
     def _probe_video_duration(self, file_path: str) -> float | None:
         """
