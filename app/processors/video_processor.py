@@ -47,6 +47,7 @@ from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.cuda_timeline import nvtx_range
 from app.helpers.sequential_rotate_stabilizer import SequentialRotateStabilizer
+from app.helpers.temporal_antiflicker import FaceAntiFlicker
 from app.helpers.swap_all_match import (
     checked_input_face_buttons,
     pinned_indices_from_checked,
@@ -587,6 +588,9 @@ class VideoProcessor(QObject):
         )  # (processed BGR frame, pipeline profile or None)
 
         self.frames_pipeline_profile: Dict[int, Any] = {}
+        # Swapped-face boxes per frame (written by workers) for the anti-flicker pass.
+        self.frame_face_boxes: Dict[int, Any] = {}
+        self._face_antiflicker = FaceAntiFlicker()
 
         # EMA across consecutive *display-ordered* frames when frame enhancer + temporal
         # smooth are on (mitigates per-frame SR flicker; safe with multi-worker decode).
@@ -1031,6 +1035,8 @@ class VideoProcessor(QObject):
             del arr
         self.frames_to_display.clear()
         self.frames_pipeline_profile.clear()
+        self.frame_face_boxes.clear()
+        self._face_antiflicker.reset()
         self._reset_enhancer_temporal_smooth_state()
         self._reset_preview_frame_generation_state()
 
@@ -1106,6 +1112,36 @@ class VideoProcessor(QObject):
         self._enhancer_temporal_prev_frame = out.copy()
         self._enhancer_temporal_prev_fn = frame_number_to_display
         return out
+
+    def _apply_face_antiflicker(
+        self, frame: numpy.ndarray, frame_number_to_display: int
+    ) -> numpy.ndarray:
+        """Motion-compensated smoothing of swapped faces at the ordered display point."""
+        boxes = self.frame_face_boxes.pop(frame_number_to_display, None)
+        if len(self.frame_face_boxes) > 64:
+            # Boxes of frames that were skipped or evicted are never displayed.
+            for k in [
+                k for k in list(self.frame_face_boxes) if k < frame_number_to_display
+            ]:
+                self.frame_face_boxes.pop(k, None)
+        ctrl = self.main_window.control
+        if self.file_type != "video" or not ctrl.get(
+            "FaceAntiFlickerEnableToggle", False
+        ):
+            self._face_antiflicker.reset()
+            return frame
+        try:
+            strength = float(ctrl.get("FaceAntiFlickerStrengthSlider", 50))
+        except (TypeError, ValueError):
+            strength = 50.0
+        try:
+            return self._face_antiflicker.apply(
+                frame, frame_number_to_display, boxes, strength
+            )
+        except Exception as e:
+            print(f"[WARN] Face anti-flicker failed, frame left as is: {e}")
+            self._face_antiflicker.reset()
+            return frame
 
     @Slot(int, numpy.ndarray, object)
     def store_frame_to_display(self, frame_number, frame, profile=None):
@@ -4106,6 +4142,7 @@ class VideoProcessor(QObject):
                 frame_number_to_display,
                 is_live_stream=self.file_type in LIVE_STREAM_FILE_TYPES,
             )
+            frame = self._apply_face_antiflicker(frame, frame_number_to_display)
 
             if preview_fg:
                 k_int = self._get_preview_frame_gen_intermediate_count()

@@ -1377,6 +1377,27 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         },
     },
     "Swap settings": {
+        "FaceAntiFlickerEnableToggle": {
+            "level": 1,
+            "label": "Face anti-flicker (video)",
+            "default": False,
+            "help": "Removes shimmer and edge flicker of swapped faces between frames. The previous "
+            "result is aligned to the current frame with optical flow and blended in only where they "
+            "agree, so mouth and eye movements are not smeared. Applies to playback and recording. "
+            "Costs CPU time on the display thread: about 10 ms per frame with 3 faces at 1080p, "
+            "more at 4K, so it can lower preview FPS. Resets on seeks and scene cuts.",
+        },
+        "FaceAntiFlickerStrengthSlider": {
+            "level": 2,
+            "label": "Anti-flicker strength",
+            "min_value": "1",
+            "max_value": "100",
+            "default": "50",
+            "step": 1,
+            "parentToggle": "FaceAntiFlickerEnableToggle",
+            "requiredToggleValue": True,
+            "help": "How much of the aligned previous frame is blended into still-matching areas.",
+        },
         "ForceSwapToggle": {
             "level": 1,
             "label": "Swap Original Faces",

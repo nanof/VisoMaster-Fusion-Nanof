@@ -862,6 +862,10 @@ class FrameWorker(threading.Thread):
                     self.frame, _prof_out
                 )
             elif not self.is_single_frame:
+                _af_boxes = getattr(self, "_antiflicker_face_boxes", None)
+                if _af_boxes is not None:
+                    # Written before the queued emit, so the GUI thread sees it.
+                    self.video_processor.frame_face_boxes[self.frame_number] = _af_boxes
                 self.video_processor.frame_processed_signal.emit(
                     self.frame_number, self.frame, _prof_out
                 )
@@ -1467,6 +1471,7 @@ class FrameWorker(threading.Thread):
 
         self._swap_core_stage_accum.clear()
         self._dynamic_side_mask_cache.clear()
+        self._antiflicker_face_boxes = None
         self._pipeline_profile_inswapper_px_set = set()
         self._pipeline_profile_inswapper_auto_any = False
         # Cleared every frame: the sync preview worker is reused, so a stale value
@@ -5625,6 +5630,29 @@ class FrameWorker(threading.Thread):
 
         if perf_stages is not None:
             perf_stages.mark("std_undo_resize")
+
+        if control.get("FaceAntiFlickerEnableToggle", False) and not control.get(
+            "ManualRotationEnableToggle", False
+        ):
+            # Swapped face boxes as fractions of the frame, for the ordered
+            # anti-flicker pass in VideoProcessor.display_next_frame.
+            _det_w, _det_h = (new_w, new_h) if scale_applied else (img_w, img_h)
+            _af_boxes = []
+            for _ff in det_faces_data_for_display:
+                if _ff.get("original_face") is None:
+                    continue
+                _b = _ff.get("bbox")
+                if _b is None or len(_b) < 4:
+                    continue
+                _af_boxes.append(
+                    (
+                        float(_b[0]) / _det_w,
+                        float(_b[1]) / _det_h,
+                        float(_b[2]) / _det_w,
+                        float(_b[3]) / _det_h,
+                    )
+                )
+            self._antiflicker_face_boxes = _af_boxes
 
         processed_tensor_rgb_uint8 = img
 
