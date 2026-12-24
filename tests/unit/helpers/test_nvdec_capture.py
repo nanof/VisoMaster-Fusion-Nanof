@@ -198,3 +198,26 @@ def test_verify_rejects_simple_decoder_stuck_on_grey_frame(monkeypatch):
         _verify_with_frames(
             monkeypatch, _frames([10, 20, 122, 122]), _frames([10, 20, 30, 40])
         )
+
+
+@pytest.mark.parametrize(
+    ("header", "skips_nvdec"),
+    [
+        (b"\x1a\x45\xdf\xa3..V_MPEG4/ISO/AVC..", True),
+        (b"\x1a\x45\xdf\xa3..V_MPEGH/ISO/HEVC..", False),
+        (b"\x1a\x45\xdf\xa3..V_AV1..", False),
+        (b"\x00\x00\x00\x20ftypisom..avc1..", False),
+    ],
+)
+def test_only_h264_in_matroska_skips_nvdec(monkeypatch, tmp_path, header, skips_nvdec):
+    path = tmp_path / "video.bin"
+    path.write_bytes(header + b"\x00" * 64)
+    opened = []
+    monkeypatch.setattr(nv_video_codec, "is_pynv_available", lambda: True)
+    monkeypatch.setattr(
+        nv_video_codec,
+        "NvVideoCapture",
+        lambda p, gpu_id=None: opened.append(p) or "nvdec",
+    )
+    nv_video_codec.open_video_capture(str(path), prefer_gpu=True)
+    assert opened == ([] if skips_nvdec else [str(path)])

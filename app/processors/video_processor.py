@@ -5060,15 +5060,16 @@ class VideoProcessor(QObject):
             cache = getattr(worker, attr, None)
             if hasattr(cache, "clear"):
                 cache.clear()
+        if not self.processing and not self.is_processing_segments:
+            # A full collection takes ~0.2 s: leave it for when the user stops.
+            self.schedule_preview_gpu_cleanup()
+            return
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def _release_sync_preview_worker(self) -> None:
-        worker = self._sync_preview_worker
-        if worker is None:
-            return
-        self._finalize_sync_single_frame_worker(worker)
+        # Its caches were already dropped after its last frame.
         self._sync_preview_worker = None
 
     def schedule_preview_gpu_cleanup(self, delay_ms: int = 800) -> None:

@@ -43,6 +43,9 @@ _CODEC_FOURCC_TAGS = {"av1": "av01", "hevc": "hvc1", "h264": "avc1", "vp9": "vp0
 _VERIFY_FRAME_COUNT = 12
 _VERIFY_MAX_MEAN_ABS_DIFF = 2.0
 
+# The track list, with the codec, comes before the frames.
+_MATROSKA_HEADER_BYTES = 256 * 1024
+
 
 def reset_pynv_availability_cache() -> None:
     """Clears cached PyNvVideoCodec probe state (primarily for unit tests)."""
@@ -565,6 +568,22 @@ class NvVideoCapture:
             pass
 
 
+def is_h264_in_matroska(media_path: str) -> bool:
+    """Whether this is a Matroska file with H.264 video, read from its header.
+
+    ``SimpleDecoder`` cannot index the frames of these files: sooner or later it reads
+    the whole file (seconds to half a minute) and returns the wrong frame. Opening one
+    can look fine and fail later, so checking the first frames is slow and not enough.
+    HEVC, AV1 and VP9 in the same container work.
+    """
+    try:
+        with open(media_path, "rb") as media_file:
+            header = media_file.read(_MATROSKA_HEADER_BYTES)
+    except OSError:
+        return False
+    return header.startswith(b"\x1a\x45\xdf\xa3") and b"V_MPEG4/ISO/AVC" in header
+
+
 def open_video_capture(
     media_path: str,
     prefer_gpu: bool = True,
@@ -576,8 +595,14 @@ def open_video_capture(
     - ``prefer_gpu`` is False
     - CUDA or optional ``PyNvVideoCodec`` is unavailable (macOS, CPU, AMD/Intel GPUs, un-updated venv)
     - The file uses an unsupported codec/pixel format/container (e.g., ProRes, FFV1)
+    - The file is H.264 in Matroska (see :func:`is_h264_in_matroska`)
     """
-    if prefer_gpu and media_path and is_pynv_available():
+    if (
+        prefer_gpu
+        and media_path
+        and is_pynv_available()
+        and not is_h264_in_matroska(media_path)
+    ):
         try:
             return NvVideoCapture(media_path, gpu_id=gpu_id)
         except Exception as e:
