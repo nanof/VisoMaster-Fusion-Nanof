@@ -17,60 +17,13 @@ if TYPE_CHECKING:
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers import detector_internal_size_ui
 import app.ui.widgets.widget_components as widget_components
+from app.processors.restorer_loader import cancel_restorer_load, get_restorer_loader
 from app.ui.widgets.actions import common_actions as common_widget_actions
 
 #'''
 #    Define functions here that has to be executed when value of a control widget (In the settings tab) is changed.
 #    The first two parameters should be the MainWindow object and the new value of the control
 #'''
-
-
-# GPEN ONNX names used by FaceRestorers.model_map. With provider **Custom**, inference
-# uses GPENTorch + lazy init — eager ORT InferenceSession on the GUI thread (especially
-# FP16) can block the UI for a long time or appear frozen; ORT is still loaded on demand
-# from the worker if Custom inference fails.
-_GFPGAN_ORT_MODELS: frozenset[str] = frozenset({"GFPGANv1.4", "GFPGAN1024"})
-_GPEN_ORT_SKIP_WHEN_CUSTOM: frozenset[str] = frozenset(
-    {
-        "GPENBFR256",
-        "GPENBFR256FP16",
-        "GPENBFR512",
-        "GPENBFR1024",
-        "GPENBFR2048",
-    }
-)
-
-
-def _skip_eager_ort_load_for_gpen_custom(
-    main_window: "MainWindow", onnx_model_name: str
-) -> bool:
-    mp = main_window.models_processor
-    if onnx_model_name in _GFPGAN_ORT_MODELS:
-        return mp.device == "cuda" and torch.cuda.is_available()
-    if mp.provider_name != "Custom":
-        return False
-    return onnx_model_name in _GPEN_ORT_SKIP_WHEN_CUSTOM
-
-
-def _maybe_warm_gfpgan_torch_restorer(
-    main_window: "MainWindow", restorer_display_name: str
-) -> None:
-    """Build GFPGANTorch in the background after UI selection (avoids ORT/TRT on select)."""
-    if restorer_display_name not in ("GFPGAN-v1.4", "GFPGAN-1024"):
-        return
-    mp = main_window.models_processor
-    if mp.device != "cuda" or not torch.cuda.is_available():
-        return
-    is_1024 = restorer_display_name == "GFPGAN-1024"
-    import threading
-
-    def _warm() -> None:
-        try:
-            mp.face_restorers._get_gfpgan_runner(is_1024=is_1024)
-        except Exception as e:
-            print(f"[GFPGANTorch] Warm-up failed (non-fatal): {e}", flush=True)
-
-    threading.Thread(target=_warm, daemon=True, name="GFPGANWarmUp").start()
 
 
 def on_detector_model_selection_change(main_window: "MainWindow", new_model: str):
@@ -180,6 +133,7 @@ def change_execution_provider(main_window: "MainWindow", new_provider):
     if new_provider == main_window.models_processor.provider_name:
         common_widget_actions.update_gpu_memory_progressbar(main_window)
         return
+    cancel_restorer_load(main_window)
     main_window.video_processor.stop_processing()
     main_window.models_processor.switch_providers_priority(new_provider)
     main_window.models_processor.clear_gpu_memory()
@@ -199,6 +153,7 @@ def change_gpu_index(main_window: "MainWindow", new_gpu_index):
     if resolved == main_window.models_processor.gpu_index:
         common_widget_actions.update_gpu_memory_progressbar(main_window)
         return
+    cancel_restorer_load(main_window)
     main_window.video_processor.stop_processing()
     main_window.models_processor.set_gpu_index(resolved)
     try:
@@ -733,10 +688,38 @@ def apply_required_global_settings(
         )
 
 
+# Toggle and list of each restorer slot in the face parameters.
+_RESTORER_SLOTS = {
+    1: ("FaceRestorerEnableToggle", "FaceRestorerTypeSelection"),
+    2: ("FaceRestorerEnable2Toggle", "FaceRestorerType2Selection"),
+}
+
+
+def _select_restorer(
+    main_window: "MainWindow", slot_id: int, restorer_type: str | None
+) -> None:
+    """Point a slot at a restorer (None: off) and load it in the background."""
+    face_restorers = main_window.models_processor.face_restorers
+    active_model_attr = f"active_model_slot{slot_id}"
+    old_model_name = getattr(face_restorers, active_model_attr, None)
+    new_model_name = face_restorers.model_map.get(restorer_type)
+    setattr(face_restorers, active_model_attr, new_model_name)
+
+    get_restorer_loader(main_window).select(
+        slot_id,
+        restorer_type if new_model_name else None,
+        replaced=old_model_name if old_model_name != new_model_name else None,
+    )
+
+    video_processor = getattr(main_window, "video_processor", None)
+    if video_processor is not None:
+        video_processor.clear_restorer_infer_cache()
+
+
 def handle_restorer_state_change(
     main_window: "MainWindow", new_value: bool, control_name: str
 ):
-    """Loads or unloads a specific face restorer model based on its toggle state."""
+    """Loads or releases the restorer of a slot when its toggle changes."""
     if not isinstance(new_value, bool):
         print(
             f"[WARN] handle_restorer_state_change ignored non-boolean value "
@@ -744,173 +727,30 @@ def handle_restorer_state_change(
             flush=True,
         )
         return
-    params = main_window.current_widget_parameters
-    model_map = main_window.models_processor.face_restorers.model_map
-    face_restorers_manager = main_window.models_processor.face_restorers
-
-    model_type_key = None
-    active_model_attr = None
-    # Identify which slot is being changed and which is the "other" slot
-    other_active_model_attr = None
-
-    if control_name == "FaceRestorerEnableToggle":
-        model_type_key = "FaceRestorerTypeSelection"
-        active_model_attr = "active_model_slot1"
-        other_active_model_attr = "active_model_slot2"
-    elif control_name == "FaceRestorerEnable2Toggle":
-        model_type_key = "FaceRestorerType2Selection"
-        active_model_attr = "active_model_slot2"
-        other_active_model_attr = "active_model_slot1"
-
-    if not model_type_key:
-        return
-
-    model_type = params.get(model_type_key)
-    model_to_change = model_map.get(model_type)
-
-    if model_to_change:
-        if new_value:
-            # Check if the other slot is already using this model
-            other_model = (
-                getattr(face_restorers_manager, other_active_model_attr, None)
-                if other_active_model_attr
-                else None
-            )
-            if model_to_change == other_model:
-                print(
-                    f"[WARN] Model '{model_to_change}' is already loaded by the other restorer slot. Skipping redundant load."
-                )
-            elif not _skip_eager_ort_load_for_gpen_custom(main_window, model_to_change):
-                main_window.models_processor.load_model(model_to_change)
-            else:
-                if model_to_change in _GFPGAN_ORT_MODELS:
-                    print(
-                        f"[INFO] Skipping eager ORT load for {model_to_change} "
-                        "(GFPGANTorch on demand)."
-                    )
-                    _maybe_warm_gfpgan_torch_restorer(main_window, str(model_type))
-                else:
-                    print(
-                        f"[INFO] Custom provider: skipping eager ORT load for {model_to_change} "
-                        "(GPENTorch on demand)."
-                    )
-
-            if active_model_attr:
-                setattr(
-                    face_restorers_manager,
-                    active_model_attr,
-                    model_to_change,
-                )
-        else:
-            # Check if the other slot is using this model before unloading
-            other_model = (
-                getattr(face_restorers_manager, other_active_model_attr, None)
-                if other_active_model_attr
-                else None
-            )
-            if (
-                model_to_change != other_model
-                and not face_restorers_manager.is_model_used_by_extra_slots(
-                    model_to_change
-                )
-            ):
-                main_window.models_processor.unload_model(model_to_change)
-            else:
-                print(
-                    f"[WARN] Model '{model_to_change}' is still in use by the other restorer slot. Skipping unload."
-                )
-            if active_model_attr:
-                setattr(face_restorers_manager, active_model_attr, None)
-
-    video_processor = getattr(main_window, "video_processor", None)
-    if video_processor is not None:
-        video_processor.clear_restorer_infer_cache()
-
-    if new_value and model_type:
-        apply_restorer_required_global_settings(main_window, str(model_type))
+    for slot_id, (toggle, selection) in _RESTORER_SLOTS.items():
+        if control_name == toggle:
+            restorer_type = main_window.current_widget_parameters.get(selection)
+            _select_restorer(main_window, slot_id, restorer_type if new_value else None)
+            if new_value and restorer_type:
+                apply_restorer_required_global_settings(main_window, str(restorer_type))
 
 
 def handle_model_selection_change(
     main_window: "MainWindow", new_model_type: str, control_name: str
 ):
-    """Unloads the old model and loads the new one when a selection dropdown changes."""
-    params = main_window.current_widget_parameters
-    model_map = main_window.models_processor.face_restorers.model_map
-    face_restorers_manager = main_window.models_processor.face_restorers
-
-    is_enabled = False
-    active_model_attr = None
-    old_model_name = None
-    other_active_model_attr = None
-
-    if control_name == "FaceRestorerTypeSelection":
-        is_enabled = params.get("FaceRestorerEnableToggle", False)
-        active_model_attr = "active_model_slot1"
-        old_model_name = face_restorers_manager.active_model_slot1
-        other_active_model_attr = "active_model_slot2"
-    elif control_name == "FaceRestorerType2Selection":
-        is_enabled = params.get("FaceRestorerEnable2Toggle", False)
-        active_model_attr = "active_model_slot2"
-        old_model_name = face_restorers_manager.active_model_slot2
-        other_active_model_attr = "active_model_slot1"
-
-    new_model_name = model_map.get(new_model_type)
-
-    # Get the model currently used by the other slot
-    other_model = (
-        getattr(face_restorers_manager, other_active_model_attr, None)
-        if other_active_model_attr
-        else None
-    )
-
-    # Unload the old model only if it's different from the new one AND not in use by the other slot.
-    if (
-        old_model_name
-        and old_model_name != new_model_name
-        and old_model_name != other_model
-        and not face_restorers_manager.is_model_used_by_extra_slots(old_model_name)
-    ):
-        main_window.models_processor.unload_model(old_model_name)
-
-    # If the enhancer is enabled, load the new model, but only if it's not already loaded by the other slot.
-    if is_enabled and new_model_name:
-        if new_model_name != other_model:
-            if not _skip_eager_ort_load_for_gpen_custom(main_window, new_model_name):
-                main_window.models_processor.load_model(new_model_name)
-            else:
-                if new_model_name in _GFPGAN_ORT_MODELS:
-                    print(
-                        f"[INFO] Skipping eager ORT load for {new_model_name} "
-                        "(GFPGANTorch on demand)."
-                    )
-                    _maybe_warm_gfpgan_torch_restorer(main_window, str(new_model_type))
-                else:
-                    print(
-                        f"[INFO] Custom provider: skipping eager ORT load for {new_model_name} "
-                        "(GPENTorch on demand)."
-                    )
-        else:
-            print(
-                f"[WARN] Model '{new_model_name}' is already loaded by the other restorer slot. Skipping redundant load."
+    """Loads the restorer chosen in a list, if its slot is on."""
+    for slot_id, (toggle, selection) in _RESTORER_SLOTS.items():
+        if control_name == selection:
+            is_enabled = main_window.current_widget_parameters.get(toggle, False)
+            _select_restorer(
+                main_window, slot_id, new_model_type if is_enabled else None
             )
-
-        if active_model_attr:
-            setattr(
-                face_restorers_manager,
-                active_model_attr,
-                new_model_name,
-            )
-    elif active_model_attr:
-        setattr(face_restorers_manager, active_model_attr, None)
-
-    video_processor = getattr(main_window, "video_processor", None)
-    if video_processor is not None:
-        video_processor.clear_restorer_infer_cache()
-
     apply_restorer_required_global_settings(main_window, str(new_model_type))
-    # update_parameter refreshes before this loader runs; re-preview once the
-    # restorer session is ready so paused frames are not left on a stale crop.
-    common_widget_actions.refresh_frame(main_window)
+
+
+# The preview must know that a load is pending before it asks for a new frame.
+handle_restorer_state_change.refresh_frame_after = True
+handle_model_selection_change.refresh_frame_after = True
 
 
 def handle_face_detailer_change(main_window: "MainWindow", new_value, control_name: str):

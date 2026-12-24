@@ -12,6 +12,7 @@ from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.miscellaneous import get_video_rotation
 from app.helpers.typing_helper import ControlTypes
+from app.processors.restorer_loader import cancel_restorer_load
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -318,7 +319,8 @@ def update_parameter(
     # --- Trigger actions ---
 
     # Refresh the frame if needed
-    if enable_refresh_frame:
+    refresh_after = getattr(exec_function, "refresh_frame_after", False)
+    if enable_refresh_frame and not refresh_after:
         refresh_frame(main_window)
 
     # Execute the associated function if the value has changed
@@ -327,6 +329,9 @@ def update_parameter(
         # The first argument is always the main_window, followed by the new value
         final_exec_args: list = [main_window, parameter_value] + exec_function_args
         exec_function(*final_exec_args)
+
+    if enable_refresh_frame and refresh_after:
+        refresh_frame(main_window)
 
     sync_all_widgets_for_parameter_key(main_window, parameter_name, parameter_value)
 
@@ -864,6 +869,7 @@ def set_gpu_memory_progressbars_values(main_window: "MainWindow", memory_rows):
 
 
 def clear_gpu_memory(main_window: "MainWindow"):
+    cancel_restorer_load(main_window)
     main_window.video_processor.stop_processing()
     main_window.models_processor.clear_gpu_memory()
     for _b in getattr(main_window, "_vram_progress_bars", [main_window.vramProgressBar]):

@@ -67,6 +67,13 @@ def _hide_preview_notification(main_window: "MainWindow") -> None:
         lbl.setVisible(False)
 
 
+def hide_preview_notification(main_window: "MainWindow", message: str) -> None:
+    """Hide the toast if it still shows ``message``."""
+    lbl = getattr(main_window, "previewNotificationLabel", None)
+    if lbl is not None and lbl.text() == message:
+        _hide_preview_notification(main_window)
+
+
 def _ensure_hide_timer(main_window: "MainWindow") -> QtCore.QTimer:
     t = getattr(main_window, "_preview_notification_timer", None)
     if t is None:

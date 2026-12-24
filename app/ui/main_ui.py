@@ -33,6 +33,12 @@ import app.ui.widgets.actions.control_actions as control_actions
 from app.ui.widgets.actions import gpu_settings_actions
 from app.processors.video_processor import VideoProcessor
 from app.processors.models_processor import ModelsProcessor
+from app.processors.restorer_loader import (
+    cancel_restorer_load,
+    get_restorer_loader,
+    is_restorer_loader_busy,
+    is_restorer_loading,
+)
 from app.ui.widgets import widget_components
 from app.ui.widgets.event_filters import (
     GraphicsViewEventFilter,
@@ -117,6 +123,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Connect the signals from the worker thread to our new slots
         self.models_processor.show_build_dialog.connect(self.show_build_dialog)
         self.models_processor.hide_build_dialog.connect(self.hide_build_dialog)
+        restorer_loader = get_restorer_loader(self)
+        restorer_loader.load_started.connect(self._on_restorer_load_started)
+        restorer_loader.load_finished.connect(self._on_restorer_load_finished)
 
         self.target_videos: Dict[
             str, widget_components.TargetMediaCardButton
@@ -393,12 +402,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         self._model_idle_evict_timer = QtCore.QTimer(self)
         self._model_idle_evict_timer.setInterval(5_000)
-        self._model_idle_evict_timer.timeout.connect(
-            partial(
-                lambda mw: mw.models_processor.evict_idle_onnx_models(),
-                self,
-            )
-        )
+        self._model_idle_evict_timer.timeout.connect(self._evict_idle_models)
         self._model_idle_evict_timer.start()
 
         self.previewNotificationLabel = QtWidgets.QLabel("", self.graphicsViewFrame)
@@ -1027,6 +1031,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Slot to show or update the TensorRT build progress dialog.
         This function is guaranteed to run in the main GUI thread.
         """
+        # A restorer loading in the background has its own notice: this dialog is
+        # modal and would block the window that the load leaves free.
+        if is_restorer_loader_busy(self):
+            return
         self.models_processor.present_simple_build_dialog(title, text)
         # Force the GUI to update immediately. User input stays queued so a
         # pending mouse release is not stolen from the widget that owns it.
@@ -1043,6 +1051,30 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.models_processor._on_build_dialog_hide()
         if self.build_progress_dialog:
             self.build_progress_dialog.close()
+
+    @QtCore.Slot(str)
+    def _on_restorer_load_started(self, restorer_type: str) -> None:
+        if not is_restorer_loading(self):
+            return
+        self._restorer_notice = f"Loading {restorer_type}…"
+        preview_notification_actions.show_preview_notification(
+            self, self._restorer_notice, duration_ms=600_000
+        )
+
+    @QtCore.Slot()
+    def _on_restorer_load_finished(self) -> None:
+        if is_restorer_loading(self):
+            return
+        preview_notification_actions.hide_preview_notification(
+            self, getattr(self, "_restorer_notice", "")
+        )
+        common_widget_actions.update_gpu_memory_progressbar(self)
+
+    @QtCore.Slot()
+    def _evict_idle_models(self) -> None:
+        # Evicting needs the lock that a load holds for seconds.
+        if not is_restorer_loader_busy(self):
+            self.models_processor.evict_idle_onnx_models()
 
     def __init__(self):
         super(MainWindow, self).__init__()
@@ -1304,6 +1336,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def closeEvent(self, event):
         print("[INFO] MainWindow: closeEvent called.")
 
+        cancel_restorer_load(self)
         list_view_actions.stop_filter_workers(self)
         self.video_processor.stop_processing()
         # Keep the cards alive: the workspace is serialized from these dicts below.

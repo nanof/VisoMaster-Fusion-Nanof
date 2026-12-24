@@ -35,6 +35,7 @@ from PySide6.QtGui import QPixmap
 
 # Internal project imports
 from app.processors.workers.frame_worker import FrameWorker, _env_flag
+from app.processors.restorer_loader import is_restorer_loading
 from app.processors.utils import cuda_sync
 from app.ui.widgets.actions import graphics_view_actions
 from app.ui.widgets.actions import common_actions as common_widget_actions
@@ -4999,6 +5000,8 @@ class VideoProcessor(QObject):
         current_worker = self._current_single_frame_worker
         if current_worker is not None and current_worker.is_alive():
             return
+        if is_restorer_loading(self.main_window):
+            return
 
         request = self._pending_single_frame_request
         self._pending_single_frame_request = None
@@ -5169,8 +5172,10 @@ class VideoProcessor(QObject):
                 "frame": frame,
                 "generation": self._single_frame_request_generation,
             }
-            if prev is not None and prev.is_alive():
-                prev.stop_event.set()
+            prev_alive = prev is not None and prev.is_alive()
+            if prev_alive or is_restorer_loading(self.main_window):
+                if prev_alive:
+                    prev.stop_event.set()
                 self._pending_single_frame_request = request
                 frameworker_delay = max(
                     int(

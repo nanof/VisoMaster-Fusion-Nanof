@@ -4,6 +4,7 @@ import json
 import math
 import os
 import threading
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
@@ -13,6 +14,7 @@ from torchvision.transforms import v2
 from skimage import transform as trans
 import kornia.geometry.transform as kgm
 
+from app.processors.models_data import compound_models_mapping
 from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
@@ -36,6 +38,18 @@ RESTORER_MODEL_MAP = {
     "DMDNet": "DMDNetTorch",
     "DMDNet FP16": "DMDNetTorch",
     "OSDFace": "OSDFace",
+}
+
+
+# Arguments of ``_get_gpen_runner`` for each GPEN restorer.
+_GPEN_RUNNER_KEYS = {
+    "GPEN-256": (256, "std"),
+    "GPEN-256 FP16 (HF)": (256, "fp16hf"),
+    "GPEN-256 Fast (128→256)": (256, "std"),
+    "GPEN-256 Fast FP16 (128→256)": (256, "fp16hf"),
+    "GPEN-512": (512, "std"),
+    "GPEN-1024": (1024, "std"),
+    "GPEN-2048": (2048, "std"),
 }
 
 
@@ -363,6 +377,56 @@ class FaceRestorers:
             return torch.float32
         model_name = "GFPGAN1024" if is_1024 else "GFPGANv1.4"
         return self._ort_output_dtype(model_name, "output")
+
+    def _gpen_output_dtype(self, model_name: str) -> torch.dtype:
+        # Asking the ORT session would load it, and the custom kernel never uses it.
+        if self._prefer_custom_gpen():
+            return torch.float32
+        return self._ort_output_dtype(model_name, "output")
+
+    def _custom_runner_getter(self, restorer_type: str):
+        """Function that builds the custom kernel of this restorer, or None."""
+        if restorer_type in ("GFPGAN-v1.4", "GFPGAN-1024"):
+            if self._gfpgan_prefers_torch():
+                is_1024 = restorer_type == "GFPGAN-1024"
+                return partial(self._get_gfpgan_runner, is_1024=is_1024)
+        elif restorer_type in _GPEN_RUNNER_KEYS:
+            if self._prefer_custom_gpen():
+                return partial(self._get_gpen_runner, *_GPEN_RUNNER_KEYS[restorer_type])
+        elif restorer_type == "CodeFormer":
+            if self.models_processor.provider_name == "Custom":
+                return self._get_codeformer_torch
+        return None
+
+    def is_restorer_ready(self, restorer_type: str) -> bool:
+        """Whether a frame can use this restorer without waiting for a load."""
+        if self._custom_runner_getter(restorer_type) is not None:
+            if restorer_type == "GFPGAN-v1.4":
+                return self._gfpgan_runner is not None
+            if restorer_type == "GFPGAN-1024":
+                return self._gfpgan1024_runner is not None
+            if restorer_type == "CodeFormer":
+                return self._codeformer_torch is not None
+            return _GPEN_RUNNER_KEYS[restorer_type] in self._gpen_runner
+        model_name = self.model_map.get(restorer_type)
+        if model_name is None:
+            return True
+        if model_name == "DMDNetTorch":
+            return self._dmdnet_model is not None
+        mp = self.models_processor
+        return all(
+            mp.models.get(part) is not None or mp.models_trt.get(part) is not None
+            for part in compound_models_mapping.get(model_name, (model_name,))
+        )
+
+    def prepare_restorer(self, restorer_type: str) -> None:
+        """Load what the next frame needs to run this restorer."""
+        build_runner = self._custom_runner_getter(restorer_type)
+        if build_runner is not None and build_runner() is not None:
+            return
+        model_name = self.model_map.get(restorer_type)
+        if model_name is not None:
+            self.models_processor.load_model(model_name)
 
     def _get_gfpgan_runner(self, is_1024: bool = False):
         """Lazily load GFPGANTorch + CUDA graph runner (FP16 PyTorch kernel)."""
@@ -1049,7 +1113,7 @@ class FaceRestorers:
         elif restorer_type == "GPEN-256":
             outpred = torch.empty(
                 (1, 3, 256, 256),
-                dtype=self._ort_output_dtype("GPENBFR256", "output"),
+                dtype=self._gpen_output_dtype("GPENBFR256"),
                 device=dev,
             ).contiguous()
             if self.run_GPEN_256(temp, outpred) is False:
@@ -1058,7 +1122,7 @@ class FaceRestorers:
         elif restorer_type == "GPEN-256 FP16 (HF)":
             outpred = torch.empty(
                 (1, 3, 256, 256),
-                dtype=self._ort_output_dtype("GPENBFR256FP16", "output"),
+                dtype=self._gpen_output_dtype("GPENBFR256FP16"),
                 device=dev,
             ).contiguous()
             if (
@@ -1072,7 +1136,7 @@ class FaceRestorers:
         elif restorer_type == "GPEN-256 Fast (128→256)":
             outpred = torch.empty(
                 (1, 3, 256, 256),
-                dtype=self._ort_output_dtype("GPENBFR256", "output"),
+                dtype=self._gpen_output_dtype("GPENBFR256"),
                 device=dev,
             ).contiguous()
             if self.run_GPEN_256(temp, outpred) is False:
@@ -1081,7 +1145,7 @@ class FaceRestorers:
         elif restorer_type == "GPEN-256 Fast FP16 (128→256)":
             outpred = torch.empty(
                 (1, 3, 256, 256),
-                dtype=self._ort_output_dtype("GPENBFR256FP16", "output"),
+                dtype=self._gpen_output_dtype("GPENBFR256FP16"),
                 device=dev,
             ).contiguous()
             if (
@@ -1095,7 +1159,7 @@ class FaceRestorers:
         elif restorer_type == "GPEN-512":
             outpred = torch.empty(
                 (1, 3, 512, 512),
-                dtype=self._ort_output_dtype("GPENBFR512", "output"),
+                dtype=self._gpen_output_dtype("GPENBFR512"),
                 device=dev,
             ).contiguous()
             if self.run_GPEN_512(temp, outpred) is False:
@@ -1105,7 +1169,7 @@ class FaceRestorers:
             temp = v2.functional.resize(temp, [1024, 1024], antialias=False)
             outpred = torch.empty(
                 (1, 3, 1024, 1024),
-                dtype=self._ort_output_dtype("GPENBFR1024", "output"),
+                dtype=self._gpen_output_dtype("GPENBFR1024"),
                 device=dev,
             ).contiguous()
             if self.run_GPEN_1024(temp, outpred) is False:
@@ -1115,7 +1179,7 @@ class FaceRestorers:
             temp = v2.functional.resize(temp, [2048, 2048], antialias=False)
             outpred = torch.empty(
                 (1, 3, 2048, 2048),
-                dtype=self._ort_output_dtype("GPENBFR2048", "output"),
+                dtype=self._gpen_output_dtype("GPENBFR2048"),
                 device=dev,
             ).contiguous()
             if self.run_GPEN_2048(temp, outpred) is False:

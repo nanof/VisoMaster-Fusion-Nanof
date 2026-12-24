@@ -17,6 +17,7 @@ from PySide6 import QtGui, QtWidgets, QtCore
 from app.helpers import qt_lifecycle, swap_all_match
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes, MarkerData
 from app.helpers.miscellaneous import get_video_rotation
+from app.processors.restorer_loader import is_restorer_loader_busy
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -2755,10 +2756,13 @@ def process_swap_faces(main_window: "MainWindow"):
     before control returns to the UI, matching the behaviour of the single-frame-step
     advance button.  Build-progress dialogs are shown via show_build_dialog signals
     emitted before each TensorRT build; those signals call processEvents() so the
-    dialog paints even while the main thread is occupied.
+    dialog paints even while the main thread is occupied.  While a restorer loads in
+    the background the frame waits for it instead, without holding the UI.
     """
     video_processor = main_window.video_processor
-    video_processor.process_current_frame(synchronous=True)
+    video_processor.process_current_frame(
+        synchronous=not is_restorer_loader_busy(main_window)
+    )
 
 
 def process_edit_faces(main_window: "MainWindow"):
@@ -2767,7 +2771,9 @@ def process_edit_faces(main_window: "MainWindow"):
     Runs synchronously for the same reason as process_swap_faces.
     """
     video_processor = main_window.video_processor
-    video_processor.process_current_frame(synchronous=True)
+    video_processor.process_current_frame(
+        synchronous=not is_restorer_loader_busy(main_window)
+    )
 
 
 def process_compare_checkboxes(main_window: "MainWindow"):
