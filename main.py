@@ -7,6 +7,7 @@ from app.helpers.console_color import (
     install_colored_console_streams,
     install_utf8_console_streams,
 )
+from app.helpers.power_throttling import disable_power_throttling
 from app.ui import startup_splash
 from app.ui.core.proxy_style import ProxyStyle
 from app.ui.widgets.tooltip_utils import install_tooltip_vertical_wrap
@@ -50,6 +51,12 @@ def _initial_stylesheet() -> str:
 if __name__ == "__main__":
     install_utf8_console_streams()
     install_colored_console_streams()
+    # Same processing speed whether the window is in front, covered or minimized.
+    applied, reason = disable_power_throttling()
+    if applied:
+        print("[INFO] Windows power throttling disabled for VisoMaster.")
+    elif reason != "not Windows":
+        print(f"[INFO] Windows power throttling unchanged: {reason}")
     app = QtWidgets.QApplication(sys.argv)
     startup_splash.show("Loading PyTorch…")
 
