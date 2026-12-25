@@ -381,7 +381,7 @@ def test_finalize_default_style_recording_uses_rebuilt_audio_when_frames_skipped
             concat_calls.append((audio_files, temp_audio_dir)) or str(rebuilt_audio)
         ),
         _write_video_only_output=lambda *args: True,
-        _apply_post_record_minterpolate_if_enabled=lambda *args: None,
+        _run_post_record_passes=lambda *args: None,
         _log_processing_summary=lambda *args: None,
         _auto_save_workspace_for_output=lambda *args: None,
         disable_virtualcam=lambda: None,
@@ -478,7 +478,7 @@ def _make_finalize_default_style_recording_dummy(
         _extract_audio_segments=lambda *_args, **_kwargs: (True, []),
         _concatenate_audio_segments=lambda *_args, **_kwargs: None,
         _write_video_only_output=lambda *args: True,
-        _apply_post_record_minterpolate_if_enabled=lambda *args: None,
+        _run_post_record_passes=lambda *args: None,
         _log_processing_summary=lambda *args: None,
         disable_virtualcam=lambda: None,
         processing_stopped_signal=SimpleNamespace(emit=lambda: None),

@@ -1886,6 +1886,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
                 "PMRF 2x",
                 "FlashVSR Tiny",
                 "FlashVSR Full",
+                "FlashVSR+ Turbo (recordings)",
                 "SeedVR2 3B",
                 "SeedVR2 7B",
             ],
@@ -1896,7 +1897,13 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
                 "HYPIR SD2: one-step SD2.1+LoRA restoration (play/preview; 1× keeps "
                 "resolution). PMRF 2x: tiled face/restoration then resize (export). "
                 "FlashVSR Tiny: streaming LQ VSR, one canvas ≤640×768 then resize. "
-                "FlashVSR Full: same DiT plus Wan VAE. SeedVR2 3B/7B: one-step "
+                "FlashVSR Full: same DiT plus Wan VAE. FlashVSR+ Turbo: only for "
+                "recordings, not for preview, images or webcam display. It upscales "
+                "the saved video in the background and replaces it when done; about "
+                "0.1 s per frame for a 768×640 result and 0.6 s for 1080p on an RTX "
+                "5070 Ti. 1080p needs about 11 GB of free VRAM; with less, it works "
+                "at a lower resolution and resizes the result. Skipped for HDR "
+                "recordings. First use downloads about 7 GB. SeedVR2 3B/7B: one-step "
                 "restoration (3B fp8 is lighter; 7B fp16 needs much more VRAM)."
             ),
             "exec_function": control_actions.handle_pipeline_upscaler_type_change,
@@ -1912,7 +1919,9 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": (
                 "Spatial multiplier of the finished frame. 1× restores in place (HYPIR). "
                 "2× is the PMRF export path. FlashVSR is trained for 4× but still "
-                "infers at a small streaming canvas and then resizes. SeedVR2 uses this "
+                "infers at a small streaming canvas and then resizes. FlashVSR+ Turbo "
+                "works at the output size: use 2× or 4×, because at 1× it redraws eyes, "
+                "mouth and fine detail instead of adding any. SeedVR2 uses this "
                 "as target shortest-edge = input shortest-edge × scale."
             ),
         },

@@ -95,6 +95,7 @@ torchmetrics==1.9.0
 torchvision==0.26.0+cu130
 tqdm==4.67.3
 transformers==4.46.3
+triton-windows==3.6.0.post26
 typing-extensions==4.15.0
 urllib3==2.6.3
 wcwidth==0.7.0

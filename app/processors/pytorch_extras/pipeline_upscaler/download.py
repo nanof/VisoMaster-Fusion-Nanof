@@ -14,6 +14,8 @@ from app.processors.pytorch_extras.pipeline_upscaler.paths import (
     flashvsr_prompt_path,
     flashvsr_root,
     flashvsr_tcdecoder_path,
+    flashvsr_turbo_dit_path,
+    flashvsr_turbo_lq_proj_path,
     flashvsr_vae_path,
     hypir_root,
     hypir_sd2_dir,
@@ -27,10 +29,12 @@ from app.processors.pytorch_extras.pipeline_upscaler.scale import (
     PIPELINE_UPSCALER_TYPE_FLASHVSR_FULL,
     PIPELINE_UPSCALER_TYPE_SEEDVR2_7B,
     PMRF_TYPES,
+    POST_RECORD_TYPES,
     SEEDVR2_TYPES,
 )
 
 _HF_FLASHVSR = "JunhaoZhuang/FlashVSR-v1.1"
+_HF_FLASHVSR_PLUS = "ruchangyao/FlashVSR_plus"
 _HF_SEEDVR2 = "numz/SeedVR2_comfyUI"
 _HF_HYPIR = "lxq007/HYPIR"
 # stabilityai/stable-diffusion-2-1-base is gated/removed; use public 512-base mirrors.
@@ -159,6 +163,18 @@ def ensure_weights(model_type: str) -> None:
             _hf_download(_HF_FLASHVSR, "Wan2.1_VAE.pth", flashvsr_vae_path())
         else:
             _hf_download(_HF_FLASHVSR, "TCDecoder.ckpt", flashvsr_tcdecoder_path())
+        return
+    if model_type in POST_RECORD_TYPES:
+        _hf_download(
+            _HF_FLASHVSR_PLUS, "turbo/dit.safetensors", flashvsr_turbo_dit_path()
+        )
+        _hf_download(
+            _HF_FLASHVSR_PLUS,
+            "turbo/lq_proj_in.safetensors",
+            flashvsr_turbo_lq_proj_path(),
+        )
+        _url_download(_PROMPT_URL, flashvsr_prompt_path())
+        _hf_download(_HF_FLASHVSR, "TCDecoder.ckpt", flashvsr_tcdecoder_path())
         return
     if model_type in SEEDVR2_TYPES:
         seedvr2_root().mkdir(parents=True, exist_ok=True)

@@ -108,6 +108,39 @@ def _make_clip(path, frames=10):
     )  # fmt: skip
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_video_that_starts_late_keeps_its_frame_count(tmp_path):
+    clip, late = tmp_path / "clip.mp4", tmp_path / "late.mp4"
+    _make_clip(clip)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error", "-itsoffset", "0.08",
+            "-i", str(clip), "-f", "lavfi", "-i", "sine=duration=1",
+            "-c:v", "copy", "-c:a", "aac", str(late),
+        ],
+        check=True,
+    )  # fmt: skip
+
+    def copy(frames, write):
+        for frame in frames:
+            write(frame)
+
+    written = rf.stream_through_ffmpeg(
+        str(late),
+        str(tmp_path / "out.mp4"),
+        width=64,
+        height=48,
+        out_width=64,
+        out_height=48,
+        fps_in=10.0,
+        fps_out=10.0,
+        process=copy,
+        video_encoder_args=["-c:v", "libx264", "-pix_fmt", "yuv420p"],
+        has_audio=True,
+    )
+    assert written == 10
+
+
 def _fake_vp(video_size, models, done):
 
     vp = SimpleNamespace(
@@ -122,7 +155,7 @@ def _fake_vp(video_size, models, done):
         _probe_video_duration=lambda _p: 1.0,
         post_record_framegen_done=SimpleNamespace(emit=lambda *a: done.append(a)),
     )
-    vp._rife_framegen_encoder_args = lambda: ["-c:v", "libx264"]
+    vp._rife_framegen_encoder_args = lambda *_: ["-c:v", "libx264"]
     return vp
 
 
@@ -179,8 +212,8 @@ def test_missing_rife_model_keeps_the_original_video(tmp_path, monkeypatch):
     )
     vp = _fake_vp((64, 48), models, done)
     # The real encoder arguments, built from the control dict.
-    vp._rife_framegen_encoder_args = lambda: VideoProcessor._rife_framegen_encoder_args(
-        vp
+    vp._rife_framegen_encoder_args = lambda *_: (
+        VideoProcessor._rife_framegen_encoder_args(vp)
     )
 
     monkeypatch.setattr("app.processors.video_processor.threading.Thread", _SyncThread)

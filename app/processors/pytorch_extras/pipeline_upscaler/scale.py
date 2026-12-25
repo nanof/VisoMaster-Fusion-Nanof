@@ -8,6 +8,7 @@ PIPELINE_UPSCALER_TYPE_HYPIR = "HYPIR SD2"
 PIPELINE_UPSCALER_TYPE_PMRF = "PMRF 2x"
 PIPELINE_UPSCALER_TYPE_FLASHVSR_TINY = "FlashVSR Tiny"
 PIPELINE_UPSCALER_TYPE_FLASHVSR_FULL = "FlashVSR Full"
+PIPELINE_UPSCALER_TYPE_FLASHVSR_TURBO = "FlashVSR+ Turbo (recordings)"
 PIPELINE_UPSCALER_TYPE_SEEDVR2_3B = "SeedVR2 3B"
 PIPELINE_UPSCALER_TYPE_SEEDVR2_7B = "SeedVR2 7B"
 
@@ -16,6 +17,7 @@ PIPELINE_UPSCALER_TYPES = (
     PIPELINE_UPSCALER_TYPE_PMRF,
     PIPELINE_UPSCALER_TYPE_FLASHVSR_TINY,
     PIPELINE_UPSCALER_TYPE_FLASHVSR_FULL,
+    PIPELINE_UPSCALER_TYPE_FLASHVSR_TURBO,
     PIPELINE_UPSCALER_TYPE_SEEDVR2_3B,
     PIPELINE_UPSCALER_TYPE_SEEDVR2_7B,
 )
@@ -28,6 +30,8 @@ FLASHVSR_TYPES = frozenset(
         PIPELINE_UPSCALER_TYPE_FLASHVSR_FULL,
     }
 )
+# Run once over the finished recording instead of on each frame.
+POST_RECORD_TYPES = frozenset({PIPELINE_UPSCALER_TYPE_FLASHVSR_TURBO})
 SEEDVR2_TYPES = frozenset(
     {
         PIPELINE_UPSCALER_TYPE_SEEDVR2_3B,
@@ -40,6 +44,7 @@ _DEFAULT_SCALE = {
     PIPELINE_UPSCALER_TYPE_PMRF: 2,
     PIPELINE_UPSCALER_TYPE_FLASHVSR_TINY: 4,
     PIPELINE_UPSCALER_TYPE_FLASHVSR_FULL: 4,
+    PIPELINE_UPSCALER_TYPE_FLASHVSR_TURBO: 4,
     PIPELINE_UPSCALER_TYPE_SEEDVR2_3B: 4,
     PIPELINE_UPSCALER_TYPE_SEEDVR2_7B: 4,
 }
@@ -63,6 +68,14 @@ def pipeline_upscaler_type(control: Mapping[str, Any] | None) -> str:
     return PIPELINE_UPSCALER_TYPE_HYPIR
 
 
+def pipeline_upscaler_is_post_record(control: Mapping[str, Any] | None) -> bool:
+    """True when the enabled upscaler runs on the finished recording."""
+    return (
+        pipeline_upscaler_enabled(control)
+        and pipeline_upscaler_type(control) in POST_RECORD_TYPES
+    )
+
+
 def pipeline_upscaler_scale_factor(control: Mapping[str, Any] | None) -> int:
     """Spatial multiplier applied after the rest of the pipeline (1 if disabled)."""
     if not pipeline_upscaler_enabled(control):
@@ -82,7 +95,12 @@ def pipeline_upscaler_scale_factor(control: Mapping[str, Any] | None) -> int:
 def pipeline_upscaler_output_dims(
     control: Mapping[str, Any] | None, *, frame_height: int, frame_width: int
 ) -> tuple[int, int]:
-    """Height/width after the last-stage upscaler (even, for video codecs)."""
+    """Height/width after the last-stage upscaler (even, for video codecs).
+
+    Post-record types leave the frames, and so the recording, at their size.
+    """
+    if pipeline_upscaler_is_post_record(control):
+        return int(frame_height), int(frame_width)
     scale = pipeline_upscaler_scale_factor(control)
     if scale <= 1:
         return int(frame_height), int(frame_width)

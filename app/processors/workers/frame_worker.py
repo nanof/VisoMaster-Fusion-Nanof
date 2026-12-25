@@ -1626,6 +1626,12 @@ class FrameWorker(threading.Thread):
     def _pipeline_upscaler_apply_bgr(self, bgr: np.ndarray, control: dict) -> np.ndarray:
         """Last-stage FlashVSR / SeedVR2. Never raises; returns ``bgr`` unchanged on failure."""
         try:
+            from app.processors.pytorch_extras.pipeline_upscaler.scale import (
+                pipeline_upscaler_is_post_record,
+            )
+
+            if pipeline_upscaler_is_post_record(control):
+                return bgr
             engine = getattr(self.models_processor, "pipeline_upscaler_engine", None)
             if engine is None or not getattr(engine, "is_loaded", False):
                 if not getattr(self, "_pipeline_upscaler_gone_logged", False):

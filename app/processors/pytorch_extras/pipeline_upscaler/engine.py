@@ -24,6 +24,7 @@ from app.processors.pytorch_extras.pipeline_upscaler.scale import (
     FLASHVSR_TYPES,
     HYPIR_TYPES,
     PMRF_TYPES,
+    POST_RECORD_TYPES,
     SEEDVR2_TYPES,
     pipeline_upscaler_enabled,
     pipeline_upscaler_scale_factor,
@@ -73,6 +74,11 @@ class PipelineUpscalerEngine:
                 self._last_error = assets_error_message(model_type)
                 print(f"[WARN] {self._last_error}")
                 return False
+            if model_type in POST_RECORD_TYPES:
+                # Loaded by the pass over the finished recording, not here.
+                self.unload()
+                self._last_error = None
+                return True
             with self._lock:
                 if self._loaded_type == model_type and self.is_loaded:
                     return True

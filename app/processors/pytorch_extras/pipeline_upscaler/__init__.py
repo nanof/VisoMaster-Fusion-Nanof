@@ -13,6 +13,7 @@ from app.processors.pytorch_extras.pipeline_upscaler.paths import (
 from app.processors.pytorch_extras.pipeline_upscaler.scale import (
     PIPELINE_UPSCALER_TYPES,
     pipeline_upscaler_enabled,
+    pipeline_upscaler_is_post_record,
     pipeline_upscaler_output_dims,
     pipeline_upscaler_scale_factor,
     pipeline_upscaler_type,
@@ -27,6 +28,7 @@ __all__ = [
     "format_load_error",
     "missing_python_deps",
     "pipeline_upscaler_enabled",
+    "pipeline_upscaler_is_post_record",
     "pipeline_upscaler_output_dims",
     "pipeline_upscaler_scale_factor",
     "pipeline_upscaler_type",

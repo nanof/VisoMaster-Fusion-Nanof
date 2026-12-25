@@ -12,6 +12,7 @@ from app.processors.pytorch_extras.pipeline_upscaler.scale import (
     PIPELINE_UPSCALER_TYPE_FLASHVSR_FULL,
     PIPELINE_UPSCALER_TYPE_SEEDVR2_7B,
     PMRF_TYPES,
+    POST_RECORD_TYPES,
     SEEDVR2_TYPES,
     pipeline_upscaler_type,
 )
@@ -31,6 +32,10 @@ _FLASHVSR_PYTHON_DEPS: tuple[tuple[str, str], ...] = (
     ("einops", "einops"),
     ("safetensors", "safetensors"),
     ("huggingface_hub", "huggingface-hub"),
+)
+_FLASHVSR_TURBO_PYTHON_DEPS: tuple[tuple[str, str], ...] = (
+    *_FLASHVSR_PYTHON_DEPS,
+    ("triton", "triton"),
 )
 _SEEDVR2_PYTHON_DEPS: tuple[tuple[str, str], ...] = (
     ("torch", "PyTorch"),
@@ -111,6 +116,14 @@ def flashvsr_tcdecoder_path() -> Path:
     return flashvsr_root() / "TCDecoder.ckpt"
 
 
+def flashvsr_turbo_dit_path() -> Path:
+    return flashvsr_root() / "turbo" / "dit.safetensors"
+
+
+def flashvsr_turbo_lq_proj_path() -> Path:
+    return flashvsr_root() / "turbo" / "lq_proj_in.safetensors"
+
+
 def flashvsr_vae_path() -> Path:
     return flashvsr_root() / "Wan2.1_VAE.pth"
 
@@ -148,6 +161,15 @@ def _flashvsr_required(model_type: str) -> list[Path]:
     else:
         paths.append(flashvsr_tcdecoder_path())
     return paths
+
+
+def _flashvsr_turbo_required() -> list[Path]:
+    return [
+        flashvsr_turbo_dit_path(),
+        flashvsr_turbo_lq_proj_path(),
+        flashvsr_prompt_path(),
+        flashvsr_tcdecoder_path(),
+    ]
 
 
 def _hypir_required() -> list[Path]:
@@ -190,6 +212,9 @@ def missing_assets(model_type: str) -> list[str]:
     if model_type in FLASHVSR_TYPES:
         root = flashvsr_root()
         required = _flashvsr_required(model_type)
+    elif model_type in POST_RECORD_TYPES:
+        root = flashvsr_root()
+        required = _flashvsr_turbo_required()
     elif model_type in SEEDVR2_TYPES:
         root = seedvr2_root()
         required = [seedvr2_dit_path(model_type), seedvr2_vae_path()]
@@ -218,7 +243,7 @@ def assets_error_message(model_type: str) -> str:
     missing = missing_assets(model_type)
     if not missing:
         return ""
-    if model_type in FLASHVSR_TYPES:
+    if model_type in FLASHVSR_TYPES or model_type in POST_RECORD_TYPES:
         root = flashvsr_root()
     elif model_type in SEEDVR2_TYPES:
         root = seedvr2_root()
@@ -235,6 +260,8 @@ def assets_error_message(model_type: str) -> str:
 def _deps_for_type(model_type: str) -> tuple[tuple[str, str], ...]:
     if model_type in FLASHVSR_TYPES:
         return _FLASHVSR_PYTHON_DEPS
+    if model_type in POST_RECORD_TYPES:
+        return _FLASHVSR_TURBO_PYTHON_DEPS
     if model_type in SEEDVR2_TYPES:
         return _SEEDVR2_PYTHON_DEPS
     if model_type in HYPIR_TYPES:

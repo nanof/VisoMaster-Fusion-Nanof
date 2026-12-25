@@ -2298,6 +2298,7 @@ def handle_pipeline_upscaler_toggle_change(
         mp = main_window.models_processor
         if enabled:
             from app.processors.pytorch_extras.pipeline_upscaler.scale import (
+                POST_RECORD_TYPES,
                 pipeline_upscaler_type,
             )
 
@@ -2308,7 +2309,7 @@ def handle_pipeline_upscaler_toggle_change(
                 n_threads = int(main_window.control.get("nThreadsSlider", 1) or 1)
             except (TypeError, ValueError):
                 n_threads = 1
-            if n_threads > 1:
+            if n_threads > 1 and kind not in POST_RECORD_TYPES:
                 print(
                     "[WARN] Pipeline upscaler: set Number of Threads to 1 for "
                     "stable temporal behaviour (workers otherwise finish out of order)."

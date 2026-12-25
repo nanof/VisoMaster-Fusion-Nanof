@@ -320,6 +320,8 @@ class VideoProcessor(QObject):
     neural_rife_preview_async_done = Signal(object, int, object)
     # (success, message) from the background RIFE post-record pass.
     post_record_framegen_done = Signal(bool, str)
+    # (success, message, video path, control snapshot) from the FlashVSR+ Turbo pass.
+    post_record_upscale_done = Signal(bool, str, str, object)
 
     def __init__(self, main_window: "MainWindow", num_threads=4):
         """
@@ -635,6 +637,9 @@ class VideoProcessor(QObject):
         )
         self.post_record_framegen_done.connect(
             self._on_post_record_framegen_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.post_record_upscale_done.connect(
+            self._on_post_record_upscale_done, Qt.ConnectionType.QueuedConnection
         )
         self.frame_processed_signal.connect(self.store_frame_to_display)
         self.webcam_frame_processed_signal.connect(self.store_webcam_frame_to_display)
@@ -8180,7 +8185,194 @@ class VideoProcessor(QObject):
             print(f"[WARN] Failed to probe video FPS for {file_path}: {e}")
             return None
 
-    def _apply_post_record_minterpolate_if_enabled(self, final_file_path: str) -> None:
+    def _run_post_record_passes(self, final_file_path: str) -> None:
+        """Optional passes over the saved video: upscaling, then frame generation.
+
+        One after the other: both replace the file, and frame generation reads
+        its size when it starts.
+        """
+        # A copy: the next job may load other settings before the upscaling ends.
+        ctrl = dict(self.main_window.control)
+        try:
+            if self._start_post_record_upscale(final_file_path, ctrl):
+                return
+        except Exception as e:
+            # Callers would take an exception for a failed save and write it again.
+            print(f"[ERROR] Post-record upscaling could not start: {e}")
+        self._apply_post_record_minterpolate_if_enabled(final_file_path, ctrl)
+
+    def _start_post_record_upscale(
+        self, final_file_path: str, ctrl: Dict[str, Any]
+    ) -> bool:
+        """Upscale the saved video with FlashVSR+ Turbo on a background thread.
+
+        Returns False when there is nothing to do. Otherwise
+        ``post_record_upscale_done`` is emitted at the end, also on failure. The
+        saved video is only replaced once the upscaled file is complete.
+        """
+        from app.helpers import rife_framegen
+        from app.processors.pytorch_extras.pipeline_upscaler.flashvsr_turbo import (
+            FlashVSRTurbo,
+            working_size,
+        )
+        from app.processors.pytorch_extras.pipeline_upscaler.scale import (
+            pipeline_upscaler_is_post_record,
+            pipeline_upscaler_scale_factor,
+        )
+
+        if not pipeline_upscaler_is_post_record(ctrl):
+            return False
+        if not final_file_path or not os.path.isfile(final_file_path):
+            return False
+        if ctrl.get("HDREncodeToggle", False):
+            print(
+                "[WARN] FlashVSR+ Turbo skipped: it re-encodes in SDR and would lose "
+                "the HDR master."
+            )
+            return False
+        fps = self._probe_video_stream_fps(final_file_path)
+        metrics = self._probe_source_video_metrics(final_file_path)
+        if not fps or not metrics:
+            print("[WARN] FlashVSR+ Turbo skipped: could not probe the video.")
+            return False
+        width, height = int(metrics["width"]), int(metrics["height"])
+        scale = pipeline_upscaler_scale_factor(ctrl)
+        out_w, out_h = (width * scale) & ~1, (height * scale) & ~1
+        has_audio = self._video_file_has_audio_stream(final_file_path)
+        encoder_args = self._rife_framegen_encoder_args(ctrl)
+        color_fix = bool(ctrl.get("PipelineUpscalerColorFixToggle", True))
+
+        def _run() -> tuple[str, str]:
+            """Returns (path of the upscaled video, message)."""
+            src = Path(final_file_path)
+            tmp_path = str(
+                src.parent / f"{src.stem}_upscaled_{uuid.uuid4().hex[:8]}.mp4"
+            )
+            mp = self.main_window.models_processor
+            turbo = FlashVSRTurbo(gpu_lock=mp.cuda_graph_capture_lock)
+            t0 = time.perf_counter()
+            try:
+                turbo.ensure_ready()
+                free = turbo.free_vram_gib()
+                size = working_size(out_h, out_w, free)
+                if size is None:
+                    raise RuntimeError(
+                        f"not enough free VRAM ({free:.1f} GB); unload other models"
+                    )
+                resized = size != (out_h, out_w)
+                print(
+                    f"[INFO] FlashVSR+ Turbo: {width}x{height} -> {out_w}x{out_h}"
+                    + (
+                        f", computed at {size[1]}x{size[0]} to fit in the "
+                        f"{free:.1f} GB of free VRAM"
+                        if resized
+                        else ""
+                    )
+                )
+                turbo.load(size, color_fix=color_fix)
+                total = int((self._probe_video_duration(final_file_path) or 0) * fps)
+                next_report = [0.0]
+
+                def _progress(n: int) -> None:
+                    if total and n / total >= next_report[0]:
+                        print(
+                            f"[INFO] FlashVSR+ Turbo: {min(100, 100 * n // total)}% "
+                            f"({n}/{total} frames, {time.perf_counter() - t0:.0f}s)"
+                        )
+                        next_report[0] += 0.1
+
+                def _process(frames, write) -> None:
+                    def _write(frame: numpy.ndarray) -> None:
+                        if resized:
+                            frame = cv2.resize(
+                                frame,
+                                (out_w, out_h),
+                                interpolation=cv2.INTER_LANCZOS4,
+                            )
+                        write(frame)
+
+                    turbo.upscale(frames, size, _write)
+
+                written = rife_framegen.stream_through_ffmpeg(
+                    final_file_path,
+                    tmp_path,
+                    width=width,
+                    height=height,
+                    out_width=out_w,
+                    out_height=out_h,
+                    fps_in=fps,
+                    fps_out=fps,
+                    process=_process,
+                    video_encoder_args=encoder_args,
+                    has_audio=has_audio,
+                    progress=_progress,
+                )
+            except BaseException:
+                if os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                turbo.unload()
+            detail = f"{written} frames, {time.perf_counter() - t0:.0f}s" + (
+                f", computed at {size[1]}x{size[0]} for lack of VRAM" if resized else ""
+            )
+            try:
+                os.replace(tmp_path, final_file_path)
+            except OSError as e:
+                # Most likely open in a player: keep the work under its own name.
+                print(f"[WARN] FlashVSR+ Turbo could not replace the video: {e}")
+                return tmp_path, (
+                    f"The original is in use; upscaled to {out_w}x{out_h} ({detail}) "
+                    f"as: {tmp_path}"
+                )
+            return final_file_path, (
+                f"Upscaled to {out_w}x{out_h} ({detail}): {final_file_path}"
+            )
+
+        def _worker() -> None:
+            try:
+                with rife_framegen.EXPORT_LOCK:
+                    path, msg = _run()
+                print(f"[INFO] FlashVSR+ Turbo finished. {msg}")
+                self.post_record_upscale_done.emit(True, msg, path, ctrl)
+            except Exception as e:
+                print(f"[ERROR] FlashVSR+ Turbo failed; original kept: {e}")
+                self.post_record_upscale_done.emit(
+                    False,
+                    f"Upscaling failed; the original video was kept. {e}",
+                    final_file_path,
+                    ctrl,
+                )
+
+        common_widget_actions.create_and_show_toast_message(
+            self.main_window,
+            "Upscaling in Background",
+            "FlashVSR+ Turbo is upscaling the saved video. It is replaced when done; "
+            "keep the app open.",
+        )
+        threading.Thread(
+            target=_worker, name="FlashVSRTurboPostRecord", daemon=True
+        ).start()
+        return True
+
+    @Slot(bool, str, str, object)
+    def _on_post_record_upscale_done(
+        self, success: bool, message: str, video_path: str, ctrl: Any
+    ) -> None:
+        common_widget_actions.create_and_show_toast_message(
+            self.main_window,
+            "Upscaling Done" if success else "Upscaling Failed",
+            message,
+            style_type="success" if success else "warning",
+        )
+        self._apply_post_record_minterpolate_if_enabled(video_path, ctrl)
+
+    def _apply_post_record_minterpolate_if_enabled(
+        self, final_file_path: str, ctrl: Optional[Dict[str, Any]] = None
+    ) -> None:
         """
         Optional second FFmpeg pass: motion-compensated frame interpolation (minterpolate).
 
@@ -8193,7 +8385,8 @@ class VideoProcessor(QObject):
         frame indices remapped for markers; workers must supply ordered pairs (N, N+1) before
         emitting synthetic frames.
         """
-        ctrl = self.main_window.control
+        if ctrl is None:
+            ctrl = self.main_window.control
         if not ctrl.get("PostRecordFrameGenEnableToggle", False):
             return
         if not final_file_path or not os.path.isfile(final_file_path):
@@ -8219,7 +8412,9 @@ class VideoProcessor(QObject):
             ctrl.get("PostRecordFrameGenMethodSelection", "FFmpeg minterpolate")
         )
         if method.startswith("RIFE"):
-            self._start_rife_post_record_framegen(final_file_path, fps_in, mult)
+            self._start_rife_post_record_framegen(
+                final_file_path, fps_in, mult, ctrl=ctrl
+            )
             return
 
         fps_out = min(fps_in * float(mult), 120.0)
@@ -8295,9 +8490,12 @@ class VideoProcessor(QObject):
                 except OSError:
                     pass
 
-    def _rife_framegen_encoder_args(self) -> list[str]:
+    def _rife_framegen_encoder_args(
+        self, ctrl: Optional[Dict[str, Any]] = None
+    ) -> list[str]:
         """SDR encoder settings of the recording (hevc_nvenc, quality slider)."""
-        ctrl = self.main_window.control
+        if ctrl is None:
+            ctrl = self.main_window.control
         return [
             "-vf",
             "scale=in_range=pc:out_range=tv:out_color_matrix=bt709",
@@ -8322,7 +8520,11 @@ class VideoProcessor(QObject):
         ]
 
     def _start_rife_post_record_framegen(
-        self, final_file_path: str, fps_in: float, mult: int
+        self,
+        final_file_path: str,
+        fps_in: float,
+        mult: int,
+        ctrl: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Neural frame generation (RIFE) after recording, on a background thread:
@@ -8331,7 +8533,8 @@ class VideoProcessor(QObject):
         """
         from app.helpers import rife_framegen
 
-        ctrl = self.main_window.control
+        if ctrl is None:
+            ctrl = self.main_window.control
         if ctrl.get("HDREncodeToggle", False):
             print(
                 "[WARN] Post-record RIFE frame generation skipped: it re-encodes in SDR "
@@ -8353,7 +8556,7 @@ class VideoProcessor(QObject):
             return
         width, height = int(metrics["width"]), int(metrics["height"])
         has_audio = self._video_file_has_audio_stream(final_file_path)
-        encoder_args = self._rife_framegen_encoder_args()
+        encoder_args = self._rife_framegen_encoder_args(ctrl)
         model_key = "RifePreviewInterp"
 
         def _worker() -> None:
@@ -9074,7 +9277,7 @@ class VideoProcessor(QObject):
                         f"Saved video to file: {final_file_path}",
                     )
                     saved_output_path = final_file_path
-                    self._apply_post_record_minterpolate_if_enabled(final_file_path)
+                    self._run_post_record_passes(final_file_path)
                 except Exception as e:
                     print(f"[ERROR] Audio merge failed: {e}")
                     if self.temp_file and os.path.exists(self.temp_file):
@@ -9093,9 +9296,7 @@ class VideoProcessor(QObject):
                                 f"Saved video to file (without audio): {final_file_path}",
                             )
                             saved_output_path = final_file_path
-                            self._apply_post_record_minterpolate_if_enabled(
-                                final_file_path
-                            )
+                            self._run_post_record_passes(final_file_path)
                         else:
                             self.main_window.display_messagebox_signal.emit(
                                 "Recording Error",
@@ -9825,7 +10026,7 @@ class VideoProcessor(QObject):
             print(
                 f"[INFO] --- {log_prefix}Successfully created final video: {final_file_path} ---"
             )
-            self._apply_post_record_minterpolate_if_enabled(final_file_path)
+            self._run_post_record_passes(final_file_path)
 
         except subprocess.CalledProcessError as e:
             print(f"[ERROR] FFmpeg command failed during final concatenation: {e}")
@@ -9836,7 +10037,7 @@ class VideoProcessor(QObject):
                 f"FFmpeg command failed during concatenation:\n{e}\nCould not create final video.",
             ):
                 concatenation_successful = True
-                self._apply_post_record_minterpolate_if_enabled(final_file_path)
+                self._run_post_record_passes(final_file_path)
         except FileNotFoundError:
             print("[ERROR] FFmpeg not found. Ensure it's in your system PATH.")
             self.main_window.display_messagebox_signal.emit(
@@ -9850,7 +10051,7 @@ class VideoProcessor(QObject):
                 f"An unexpected error occurred:\n{e}",
             ):
                 concatenation_successful = True
-                self._apply_post_record_minterpolate_if_enabled(final_file_path)
+                self._run_post_record_passes(final_file_path)
 
         finally:
             # 6. Cleanup

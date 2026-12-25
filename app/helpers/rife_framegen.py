@@ -13,7 +13,7 @@ import os
 import subprocess
 import tempfile
 import threading
-from typing import Callable, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence
 
 import numpy as np
 
@@ -95,26 +95,27 @@ def _read_frames(proc: subprocess.Popen, width: int, height: int):
         yield np.frombuffer(buf, dtype=np.uint8).reshape(height, width, 3)
 
 
-def run_rife_framegen(
+def stream_through_ffmpeg(
     src_path: str,
     dst_path: str,
     *,
     width: int,
     height: int,
+    out_width: int,
+    out_height: int,
     fps_in: float,
-    mult: int,
-    interpolate: InterpolateFn,
+    fps_out: float,
+    process: Callable[[Iterator[np.ndarray], Callable[[np.ndarray], None]], None],
     video_encoder_args: Sequence[str],
     has_audio: bool,
     progress: Optional[Callable[[int], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
 ) -> int:
-    """Write ``src_path`` at ``fps_in * mult`` to ``dst_path``.
+    """Decode ``src_path``, let ``process(frames, write)`` rework it, re-encode it.
 
     Returns the number of frames written. Raises on FFmpeg failure or stop
     request; ``dst_path`` may then be partial and is the caller's to remove.
     """
-    fps_out = fps_in * mult
     decode = [
         "ffmpeg",
         "-hide_banner",
@@ -124,6 +125,10 @@ def run_rife_framegen(
         src_path,
         "-map",
         "0:v:0",
+        # Joined segments start their video some milliseconds after the audio, and
+        # FFmpeg would fill that gap by repeating the first frame.
+        "-vf",
+        f"setpts=PTS-STARTPTS,fps={fps_in:.6f}",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -141,7 +146,7 @@ def run_rife_framegen(
         "-pix_fmt",
         "bgr24",
         "-s",
-        f"{width}x{height}",
+        f"{out_width}x{out_height}",
         "-r",
         f"{fps_out:.6f}",
         "-i",
@@ -163,17 +168,20 @@ def run_rife_framegen(
             stderr=enc_log,
         )
         written = 0
+
+        def _write(frame: np.ndarray) -> None:
+            nonlocal written
+            if should_stop is not None and should_stop():
+                raise RuntimeError("cancelled")
+            assert enc.stdin is not None
+            enc.stdin.write(np.ascontiguousarray(frame).tobytes())
+            written += 1
+            if progress is not None:
+                progress(written)
+
         try:
             assert enc.stdin is not None
-            for frame in generate_frames(
-                _read_frames(dec, width, height), mult, interpolate
-            ):
-                if should_stop is not None and should_stop():
-                    raise RuntimeError("frame generation cancelled")
-                enc.stdin.write(np.ascontiguousarray(frame).tobytes())
-                written += 1
-                if progress is not None:
-                    progress(written)
+            process(_read_frames(dec, width, height), _write)
             enc.stdin.close()
             enc_rc = enc.wait()
             dec_rc = dec.wait()
@@ -191,5 +199,46 @@ def run_rife_framegen(
                 f"FFmpeg failed (decode {dec_rc}, encode {enc_rc}): {detail[-500:]}"
             )
     if written == 0 or not os.path.isfile(dst_path):
-        raise RuntimeError("frame generation produced no frames")
+        raise RuntimeError("the pass produced no frames")
     return written
+
+
+def run_rife_framegen(
+    src_path: str,
+    dst_path: str,
+    *,
+    width: int,
+    height: int,
+    fps_in: float,
+    mult: int,
+    interpolate: InterpolateFn,
+    video_encoder_args: Sequence[str],
+    has_audio: bool,
+    progress: Optional[Callable[[int], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> int:
+    """Write ``src_path`` at ``fps_in * mult`` to ``dst_path``.
+
+    Returns the number of frames written. Raises on FFmpeg failure or stop
+    request; ``dst_path`` may then be partial and is the caller's to remove.
+    """
+
+    def _process(frames, write) -> None:
+        for frame in generate_frames(frames, mult, interpolate):
+            write(frame)
+
+    return stream_through_ffmpeg(
+        src_path,
+        dst_path,
+        width=width,
+        height=height,
+        out_width=width,
+        out_height=height,
+        fps_in=fps_in,
+        fps_out=fps_in * mult,
+        process=_process,
+        video_encoder_args=video_encoder_args,
+        has_audio=has_audio,
+        progress=progress,
+        should_stop=should_stop,
+    )
