@@ -329,6 +329,53 @@ def pad_image_by_size(img, image_size):
     return img
 
 
+def warp_affine_np(
+    img: torch.Tensor,
+    M: np.ndarray,
+    dsize: tuple[int, int],
+    mode: str = "bilinear",
+    padding_mode: str = "zeros",
+    align_corners: bool = True,
+) -> torch.Tensor:
+    """``kornia.warp_affine`` for one matrix that lives in NumPy.
+
+    Kornia inverts two 3x3 matrices on the GPU per call, and each one makes the CPU
+    wait for the GPU. Here the sampling matrix is computed on the CPU.
+
+    Args:
+        img: (C, H, W) or (B, C, H, W) float tensor.
+        M: 2x3 or 3x3 matrix from source to destination pixels.
+        dsize: Output (height, width).
+    """
+
+    def to_pixels(height: int, width: int) -> np.ndarray:
+        # Kornia normalizes with (size - 1) whatever align_corners says.
+        sx, sy = max(width - 1, 1e-14) / 2.0, max(height - 1, 1e-14) / 2.0
+        return np.array([[sx, 0.0, sx], [0.0, sy, sy], [0.0, 0.0, 1.0]])
+
+    src = img.unsqueeze(0) if img.dim() == 3 else img
+    batch, channels, height, width = src.shape
+    matrix = np.eye(3)
+    matrix[:2] = np.asarray(M, dtype=np.float64)[:2]
+    theta = (
+        np.linalg.inv(to_pixels(height, width))
+        @ np.linalg.inv(matrix)
+        @ to_pixels(dsize[0], dsize[1])
+    )
+    theta_t = torch.from_numpy(theta[:2].astype(np.float32)).to(
+        src.device, dtype=src.dtype, non_blocking=True
+    )
+    grid = torch.nn.functional.affine_grid(
+        theta_t.expand(batch, 2, 3),
+        [batch, channels, dsize[0], dsize[1]],
+        align_corners=align_corners,
+    )
+    out = torch.nn.functional.grid_sample(
+        src, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners
+    )
+    return out.squeeze(0) if img.dim() == 3 else out
+
+
 def transform(img, center, output_size, scale, rotation):
     """
     OPTIMIZED: GPU Warping using Kornia.
@@ -347,17 +394,7 @@ def transform(img, center, output_size, scale, rotation):
     t = t1 + t2 + t3 + t4
     M = t.params[0:2]
 
-    # Kornia GPU affine
-    M_tensor = torch.from_numpy(M).float().unsqueeze(0).to(img.device)
-    img_b = img.unsqueeze(0) if img.dim() == 3 else img
-
-    cropped = kgm.warp_affine(
-        img_b.float(),
-        M_tensor,
-        dsize=(output_size, output_size),
-        mode="bilinear",
-        align_corners=True,
-    ).squeeze(0)
+    cropped = warp_affine_np(img.float(), M, (output_size, output_size)).squeeze(0)
 
     return cropped.to(img.dtype), M
 
@@ -2435,6 +2472,9 @@ def transform_img_kgm(
         _dsize = tuple(dsize)
     else:
         _dsize = (dsize, dsize)
+
+    if isinstance(M, np.ndarray) and padding_mode != "fill":
+        return warp_affine_np(img, M, _dsize, mode, padding_mode, align_corners)
 
     # Convert M to a torch tensor if it is a numpy.ndarray
     if isinstance(M, np.ndarray):

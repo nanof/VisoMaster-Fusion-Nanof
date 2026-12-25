@@ -5,7 +5,6 @@ import os
 import torch
 import numpy as np
 from torchvision.transforms import v2
-import kornia.geometry.transform as kgm
 
 from app.processors.utils import faceutil
 from app.processors.face_editors import (
@@ -174,26 +173,7 @@ class FrameEdits:
         """
         out = faceutil.pad_image_by_size(out, dsize)
 
-        # OPTIMIZED: non_blocking=True prevents the CPU thread from stalling while waiting
-        # for the RAM-to-VRAM transfer to complete via the PCIe bus.
-        M_c2o_tensor = (
-            torch.from_numpy(M_c2o)
-            .float()
-            .unsqueeze(0)
-            .to(out.device, non_blocking=True)
-        )
-
-        out_b = out.unsqueeze(0) if out.dim() == 3 else out
-        out = kgm.warp_affine(
-            out_b,
-            M_c2o_tensor,
-            dsize=(dsize[0], dsize[1]),
-            mode="bilinear",
-            padding_mode="zeros",
-            align_corners=True,
-        ).squeeze(0)
-
-        return out
+        return faceutil.warp_affine_np(out, M_c2o, (dsize[0], dsize[1])).squeeze(0)
 
     @staticmethod
     def _bias_target_eye_ratio(eye_ratio: torch.Tensor, bias: float) -> torch.Tensor:
