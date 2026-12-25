@@ -1923,7 +1923,8 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": (
                 "HYPIR SD2: one-step SD2.1+LoRA restoration (play/preview; 1× keeps "
                 "resolution). PMRF 2x: tiled face/restoration then resize (export). "
-                "FlashVSR Tiny: streaming LQ VSR, one canvas ≤640×768 then resize. "
+                "FlashVSR Tiny: works at the output size up to about 768×1024 (less if "
+                "VRAM is short), then resizes; 2 to 4 s per frame on an RTX 5070 Ti. "
                 "FlashVSR Full: same DiT plus Wan VAE. FlashVSR+ Turbo: only for "
                 "recordings, not for preview, images or webcam display. It upscales "
                 "the saved video in the background and replaces it when done; about "
@@ -1945,8 +1946,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "requiredToggleValue": True,
             "help": (
                 "Spatial multiplier of the finished frame. 1× restores in place (HYPIR). "
-                "2× is the PMRF export path. FlashVSR is trained for 4× but still "
-                "infers at a small streaming canvas and then resizes. FlashVSR+ Turbo "
+                "2× is the PMRF export path. FlashVSR is trained for 4×. FlashVSR+ Turbo "
                 "works at the output size: use 2× or 4×, because at 1× it redraws eyes, "
                 "mouth and fine detail instead of adding any. SeedVR2 uses this "
                 "as target shortest-edge = input shortest-edge × scale."

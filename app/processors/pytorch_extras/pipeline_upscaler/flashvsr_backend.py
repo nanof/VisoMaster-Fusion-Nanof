@@ -23,22 +23,18 @@ from app.processors.pytorch_extras.pipeline_upscaler.scale import (
     PIPELINE_UPSCALER_TYPE_FLASHVSR_FULL,
 )
 
-_WORKING_CANDIDATES = (
-    (640, 768),
-    (768, 640),
-    (640, 640),
-    (512, 640),
-    (640, 512),
-    (512, 512),
-    (384, 512),
-    (512, 384),
-    (384, 384),
-)
-
 _FLASHVSR_MIN_FRAMES = 25  # TinyLong: process_total_num = (N-1)//8 - 2 needs N>=25
+# 25 frames in give 21 out. Like upstream, the clip ends with copies of the newest
+# frame, so the last output is that frame and not the one 4 frames earlier.
+_FLASHVSR_TAIL_FRAMES = 4
 _FLASHVSR_HR_MULTIPLE = 128  # DiT + PixelShuffle 16 (LQ HxW must equal pipe H/W)
 _OOM_MIN_HR_PIXELS = 384 * 384
+_MAX_HR_PIXELS = 768 * 1024  # About 4 s per frame on an RTX 5070 Ti
 _MIN_FREE_GB_TO_INFER = 1.0
+# VRAM one clip needs on top of the loaded weights, as (GiB, GiB per canvas
+# megapixel), fitted to FlashVSR Tiny runs from 256x384 to 768x1280.
+_VRAM_CLIP_GIB = (0.2, 7.7)
+_VRAM_MARGIN_GIB = 0.5
 
 
 def _drop_unusable_flash_attn() -> None:
@@ -94,9 +90,10 @@ class FlashVSRBackend:
         self.dtype = torch.bfloat16
         self._last_error: str | None = None
         self._clip: collections.deque[torch.Tensor] = collections.deque(
-            maxlen=_FLASHVSR_MIN_FRAMES
+            maxlen=_FLASHVSR_MIN_FRAMES - _FLASHVSR_TAIL_FRAMES
         )
         self._clip_hw: tuple[int, int] | None = None
+        self._budget: tuple[tuple[int, int], int] | None = None
 
     @property
     def is_loaded(self) -> bool:
@@ -107,6 +104,7 @@ class FlashVSRBackend:
         self.model_type = None
         self._clip.clear()
         self._clip_hw = None
+        self._budget = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -183,18 +181,24 @@ class FlashVSRBackend:
         except Exception:
             return 0.0
 
-    def _max_hr_pixels(self) -> int:
-        """Same-size LQ/HR tiles. Full 4K DiT OOMs on 16 GB; 640×768 is the 16 GB default."""
-        free_gb = self._cuda_free_gb()
+    def _max_hr_pixels(self, out_hw: tuple[int, int]) -> int:
+        """Canvas budget for the free VRAM, held while the output size is the same.
+
+        A new canvas restarts the clip and changes the look, so small swings in
+        free VRAM must not move it from one frame to the next.
+        """
         if self.device != "cuda":
             return 640 * 768
-        if free_gb < 1.2:
-            return 384 * 512
-        if free_gb < 2.5:
-            return 512 * 640
-        if free_gb < 6.0:
-            return 640 * 768
-        return 768 * 1024
+        free_gb = self._cuda_free_gb()
+        base, per_mpix = _VRAM_CLIP_GIB
+        if self._budget is not None and self._budget[0] == out_hw:
+            held = self._budget[1]
+            if base + per_mpix * held / 1e6 <= free_gb:
+                return held
+        fits = int((free_gb - _VRAM_MARGIN_GIB - base) / per_mpix * 1e6)
+        pixels = max(_OOM_MIN_HR_PIXELS, min(fits, _MAX_HR_PIXELS))
+        self._budget = (out_hw, pixels)
+        return pixels
 
     def _flush_cuda(self) -> None:
         gc.collect()
@@ -208,22 +212,17 @@ class FlashVSRBackend:
         text = str(exc).lower()
         return "out of memory" in text or "cuda oom" in text
 
-    def _working_hw(self, h0: int, w0: int, max_pixels: int) -> tuple[int, int]:
-        """One LQ/HR canvas. Shrink to a single 128-aligned size that fits VRAM."""
-        aligned = flashvsr_aligned_hw(h0, w0)
-        if aligned[0] * aligned[1] <= max_pixels:
-            return aligned
-        aspect = w0 / max(h0, 1)
-        best = (384, 384)
-        best_score: float | None = None
-        for th, tw in _WORKING_CANDIDATES:
-            if th * tw > max_pixels:
-                continue
-            score = -abs((tw / max(th, 1)) - aspect)
-            if best_score is None or score > best_score:
-                best_score = score
-                best = (th, tw)
-        return best
+    @staticmethod
+    def _working_hw(out_h: int, out_w: int, max_pixels: int) -> tuple[int, int]:
+        """Largest size up to the output, same shape, whose canvas fits the budget."""
+        scale = 1.0
+        while True:
+            h = max(1, round(out_h * scale))
+            w = max(1, round(out_w * scale))
+            canvas_h, canvas_w = flashvsr_aligned_hw(h, w)
+            if canvas_h * canvas_w <= max_pixels or min(h, w) <= 1:
+                return h, w
+            scale *= 0.98
 
     def _infer_streaming(
         self,
@@ -239,9 +238,9 @@ class FlashVSRBackend:
             self._clip_hw = (t_h, t_w)
         lq = _bgr_to_lq_nchw(work_bgr, t_h, t_w, self.dtype, self.device)
         self._clip.append(lq)
-        while len(self._clip) < _FLASHVSR_MIN_FRAMES:
-            self._clip.appendleft(self._clip[0].clone())
-        frames = torch.stack(list(self._clip), dim=1)
+        while len(self._clip) < self._clip.maxlen:
+            self._clip.appendleft(self._clip[0])
+        frames = torch.stack([*self._clip, *[lq] * _FLASHVSR_TAIL_FRAMES], dim=1)
         lq_vid = frames.unsqueeze(0)
         topk = 2.0 * 640 * 768 / float(max(t_h * t_w, 1))
         video = None
@@ -307,20 +306,36 @@ class FlashVSRBackend:
             )
             return np.ascontiguousarray(bicubic)
         budgets: list[int] = []
-        start = self._max_hr_pixels()
+        start = self._max_hr_pixels((s_h, s_w))
         for value in (start, 640 * 768, 512 * 640, _OOM_MIN_HR_PIXELS):
             if value <= start and value not in budgets:
                 budgets.append(value)
         last_oom: BaseException | None = None
         for max_pixels in budgets:
             try:
-                work_h, work_w = self._working_hw(h0, w0, max_pixels)
-                work = frame_bgr
-                if (h0, w0) != (work_h, work_w):
+                work_h, work_w = self._working_hw(s_h, s_w, max_pixels)
+                work = bicubic
+                if (s_h, s_w) != (work_h, work_w):
+                    shrink = work_h < h0
                     work = cv2.resize(
-                        frame_bgr, (work_w, work_h), interpolation=cv2.INTER_CUBIC
+                        frame_bgr,
+                        (work_w, work_h),
+                        interpolation=cv2.INTER_AREA if shrink else cv2.INTER_CUBIC,
                     )
-                hr = self._infer_streaming(work, color_fix=color_fix, seed=seed)
+                canvas_h, canvas_w = flashvsr_aligned_hw(work_h, work_w)
+                canvas = cv2.copyMakeBorder(
+                    work,
+                    0,
+                    canvas_h - work_h,
+                    0,
+                    canvas_w - work_w,
+                    cv2.BORDER_REPLICATE,
+                )
+                hr = self._infer_streaming(canvas, color_fix=color_fix, seed=seed)
+                hr = hr[:work_h, :work_w]
+                if max_pixels < start:
+                    # Do not run out of memory again on every frame.
+                    self._budget = ((s_h, s_w), max_pixels)
                 if (hr.shape[0], hr.shape[1]) != (s_h, s_w):
                     hr = cv2.resize(hr, (s_w, s_h), interpolation=cv2.INTER_CUBIC)
                 return np.ascontiguousarray(hr)
