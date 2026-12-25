@@ -78,6 +78,7 @@ from app.processors.models_data import (
     arcface_mapping_model_dict,
     compound_models_mapping,
     fp16_safe_models_list,
+    dynamic_batch_onnx_models,
     tensorrt_shape_infer_models,
 )
 from app.helpers.miscellaneous import is_file_exists, clear_static_grid_cache
@@ -179,6 +180,8 @@ def gamma_decode_srgb_to_linear_rgb(srgb: torch.Tensor, gamma=SRGB_GAMMA):
 # SPAN ×4: grafo dinámico + PixelShuffle; TensorRT EP (p. ej. FP16) suele dar salida corrupta con IOBinding.
 # RealEsrx4v3 (realesr-general-x4v3): con TensorRT EP + teselas + buffer de salida reutilizado suele
 # producir mosaicos/trozos desordenados; CUDA EP es estable (mismo patrón que SPAN).
+# RIFE: the TensorRT EP builds and runs but returns wrong frames, in fp32 and fp16 alike
+# (measured against known in-between frames: 13-20 dB, no better than a plain blend; CUDA EP 33-41 dB).
 # GPEN-BFR-* / GFPGAN-*: ORT TensorRT EP has been observed to hang or crash the process
 # on some Windows stacks (especially large GFPGAN-1024 engine builds). CUDA EP / GFPGANTorch
 # are stable for these restorers.
@@ -196,6 +199,8 @@ ONNX_MODELS_SKIP_TENSORRT_EP = frozenset(
         "SPANx4Nomo",
         "SPANFx4Mssim",
         "RealEsrx4v3",
+        "RifePreviewInterp",
+        "RifePreviewInterpAlt",
         "GFPGANv1.4",
         "GFPGAN1024",
         "GPENBFR256",
@@ -784,6 +789,40 @@ class ModelsProcessor(QtCore.QObject):
         self.lp_lip_array = self.face_editors.lp_lip_array
         self.rgb_to_linear_rgb_converter = None
         self.linear_rgb_to_rgb_converter = None
+
+    def _ensure_dynamic_batch_onnx(self, model_name: str, onnx_path: str) -> str:
+        """Return a copy of the ONNX that accepts any batch size.
+
+        Only for the models in ``dynamic_batch_onnx_models``. The copy is cached next
+        to the original as ``*.batch.onnx`` and reused unless the source is newer.
+        """
+        if model_name not in dynamic_batch_onnx_models:
+            return onnx_path
+
+        sidecar_path = onnx_path[: -len(".onnx")] + ".batch.onnx"
+        tmp_path = f"{sidecar_path}.{os.getpid()}.tmp"
+        try:
+            if os.path.exists(sidecar_path) and (
+                os.path.getmtime(sidecar_path) >= os.path.getmtime(onnx_path)
+            ):
+                return sidecar_path
+
+            model = onnx.load(onnx_path)
+            for value in [*model.graph.input, *model.graph.output]:
+                value.type.tensor_type.shape.dim[0].dim_param = "batch"
+            # The stored intermediate shapes still say batch 1.
+            del model.graph.value_info[:]
+            onnx.save(model, tmp_path)
+            os.replace(tmp_path, sidecar_path)
+            return sidecar_path
+        except Exception as e:
+            print(
+                f"[WARN] Could not prepare the batched ONNX for {model_name} ({e}). "
+                "Using the original, one face at a time."
+            )
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            return onnx_path
 
     def _ensure_trt_ready_onnx(self, model_name: str, onnx_path: str) -> str:
         """Return an ONNX path that the TensorRT EP can build an engine from.
@@ -1454,6 +1493,7 @@ class ModelsProcessor(QtCore.QObject):
             # coherent; the original path is untouched for download/integrity
             # checks. No-op for every model not in tensorrt_shape_infer_models.
             onnx_path = self._ensure_trt_ready_onnx(model_name, onnx_path)
+            onnx_path = self._ensure_dynamic_batch_onnx(model_name, onnx_path)
 
             session_phys = self._session_phys_for_ort_load()
             trt_cache_dir = self._tensorrt_cache_root_for_physical(session_phys)

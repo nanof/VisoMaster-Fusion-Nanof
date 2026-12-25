@@ -263,6 +263,13 @@ fp16_safe_models_list = [
     "HyperSwapv3",
 ]
 
+# Models exported with the batch size fixed to 1 whose graph works with any batch.
+# The loader builds a sidecar (``*.batch.onnx``) with a free batch dimension; without
+# it every batched run is rejected. See ModelsProcessor._ensure_dynamic_batch_onnx.
+dynamic_batch_onnx_models = [
+    "LivePortraitMotionExtractor",
+]
+
 # Models whose ONNX graph must be shape-inferred (with a static batch=1) before
 # the TensorRT EP can build an engine. The PerformRecast warping module contains
 # 5-D GridSample nodes whose outputs have no static shape, which makes the TRT EP
