@@ -124,6 +124,7 @@ def test_process_current_frame_ignores_cached_video_frame_from_other_media(monke
         _cached_raw_frame_bgr=np.full((2, 3, 3), 11, dtype=np.uint8),
         _seek_cached_frame=None,
         _get_target_input_height=lambda: None,
+        _input_upscaler=lambda: None,
         display_current_frame=lambda **kwargs: displayed_frames.append(kwargs),
         start_frame_worker=lambda frame_number, frame, is_single_frame, synchronous, fit_on_complete: (
             started_workers.append(

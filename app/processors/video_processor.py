@@ -2,7 +2,17 @@ import contextlib
 import threading
 import queue
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    cast,
+)
 import time
 import subprocess
 from pathlib import Path
@@ -47,6 +57,7 @@ from app.ui.widgets import widget_components
 from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.cuda_timeline import nvtx_range
+from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
 from app.helpers.sequential_rotate_stabilizer import SequentialRotateStabilizer
 from app.helpers.temporal_antiflicker import OrderedAntiFlicker
 from app.helpers.swap_all_match import (
@@ -291,6 +302,47 @@ class _RifeDecoupleRunnable(QRunnable):
             vp.neural_rife_preview_async_done.emit(None, self._generation, e)
 
 
+# Source frames the NVIDIA preview waits so its in-between frames are ready in time.
+NVIDIA_PREVIEW_LATENCY_FRAMES = 2
+
+
+class _NvidiaFramegenRunnable(QRunnable):
+    """All in-between frames of one pair, off the GUI thread (optional nvidia-vfx)."""
+
+    def __init__(
+        self,
+        vp: "VideoProcessor",
+        prev_bgr: numpy.ndarray,
+        curr_bgr: numpy.ndarray,
+        generation: int,
+        steps: int,
+    ) -> None:
+        super().__init__()
+        self._vp = vp
+        # Never written to after being stored, so no copies are needed.
+        self._prev = prev_bgr
+        self._curr = curr_bgr
+        self._generation = int(generation)
+        self._timesteps = [k / float(steps) for k in range(1, int(steps))]
+
+    def run(self) -> None:
+        vp = self._vp
+        # Too late for its turn, or the method changed and the generator was unloaded.
+        if (
+            self._generation < int(vp._neural_rife_applicable_gen) - 1
+            or not vp._preview_frame_interpolation_is_nvidia()
+        ):
+            return
+        try:
+            fe = vp.main_window.models_processor.frame_enhancers
+            out = fe.get_nvidia_preview_framegen().interpolate_many(
+                self._prev, self._curr, self._timesteps
+            )
+            vp.neural_rife_preview_async_done.emit(out, self._generation, None)
+        except Exception as e:
+            vp.neural_rife_preview_async_done.emit(None, self._generation, e)
+
+
 class VideoProcessor(QObject):
     """
     Manages all video, image, and webcam processing pipelines.
@@ -322,6 +374,8 @@ class VideoProcessor(QObject):
     post_record_framegen_done = Signal(bool, str)
     # (success, message, video path, control snapshot) from the FlashVSR+ Turbo pass.
     post_record_upscale_done = Signal(bool, str, str, object)
+    # The NVIDIA input upscaler finished loading in its own thread.
+    input_upscaler_ready = Signal()
 
     def __init__(self, main_window: "MainWindow", num_threads=4):
         """
@@ -441,6 +495,8 @@ class VideoProcessor(QObject):
         )
         self.ffmpeg_input_width: int = 0
         self.ffmpeg_input_height: int = 0
+        # Set when FFmpeg sends native frames and Python upscales them to this size.
+        self._ffmpeg_input_upscale_size: Optional[tuple[int, int]] = None
         self._used_ffmpeg_cap: bool = False
         self._preview_fps_cap_active: bool = False
         # Sequential FFmpeg pipe used only to downscale during decode (no FPS resample).
@@ -623,6 +679,11 @@ class VideoProcessor(QObject):
         self._neural_decouple_prev: numpy.ndarray | None = None
         self._neural_decouple_curr: numpy.ndarray | None = None
         self._neural_decouple_rife_mid: numpy.ndarray | None = None
+        # NVIDIA: in-between frames by pair, and the first frame of the pair on screen.
+        self._nvidia_decouple_mids: dict[int, list[numpy.ndarray]] = {}
+        self._nvidia_decouple_base: numpy.ndarray | None = None
+        self._nvidia_framegen_warned: bool = False
+        self._input_upscale_warned: bool = False
         self._neural_decouple_phase_t0: float = 0.0
         self._neural_decouple_ema_dt: float = 1.0 / 30.0
         self._neural_decouple_last_arrival_t: float | None = None
@@ -640,6 +701,9 @@ class VideoProcessor(QObject):
         )
         self.post_record_upscale_done.connect(
             self._on_post_record_upscale_done, Qt.ConnectionType.QueuedConnection
+        )
+        self.input_upscaler_ready.connect(
+            self._on_input_upscaler_ready, Qt.ConnectionType.QueuedConnection
         )
         self.frame_processed_signal.connect(self.store_frame_to_display)
         self.webcam_frame_processed_signal.connect(self.store_webcam_frame_to_display)
@@ -672,13 +736,16 @@ class VideoProcessor(QObject):
         self._neural_decouple_prev = None
         self._neural_decouple_curr = None
         self._neural_decouple_rife_mid = None
+        self._nvidia_decouple_mids = {}
+        self._nvidia_decouple_base = None
         self._neural_decouple_phase_t0 = 0.0
         self._neural_decouple_ema_dt = 1.0 / 30.0
         self._neural_decouple_last_arrival_t = None
         self._neural_decouple_last_fn = 0
         self._neural_decouple_profile = None
-        self._neural_rife_gen_counter = 0
-        self._neural_rife_applicable_gen = 0
+        # Never back to 0: a late result of the previous playback would match again.
+        self._neural_rife_gen_counter += 2
+        self._neural_rife_applicable_gen = self._neural_rife_gen_counter
 
     def _preview_smooth_decouple_linear_active(self) -> bool:
         """True when linear preview interpolation uses the decoupled presenter (always on; no separate toggle)."""
@@ -854,10 +921,24 @@ class VideoProcessor(QObject):
 
     @Slot(object, int, object)
     def _on_neural_rife_async_done(self, out: Any, generation: int, err: Any) -> None:
+        if isinstance(out, list):
+            # The pair on screen is the previous one, see _nvidia_decouple_frame.
+            first = int(self._neural_rife_applicable_gen) - 1
+            if int(generation) >= first:
+                mids = self._nvidia_decouple_mids
+                mids[int(generation)] = out
+                for old in [g for g in mids if g < first]:
+                    del mids[old]
+            return
         if int(generation) != int(self._neural_rife_applicable_gen):
             return
         if err is not None:
-            print(f"[WARN] Neural decoupled RIFE: {err}")
+            if not self._preview_frame_interpolation_is_nvidia():
+                print(f"[WARN] Neural decoupled RIFE: {err}")
+            elif not self._nvidia_framegen_warned:
+                # Once: a missing package or an unsupported GPU fails on every frame.
+                self._nvidia_framegen_warned = True
+                print(f"[WARN] NVIDIA frame generation is not working: {err}")
             return
         if out is None:
             return
@@ -892,6 +973,8 @@ class VideoProcessor(QObject):
         prev = self._neural_decouple_prev
         if prev is None:
             return curr
+        if self._preview_frame_interpolation_is_nvidia():
+            return self._nvidia_decouple_frame()
         u = self._neural_decouple_phase_u()
         mid = self._neural_decouple_rife_mid
         if mid is None or mid.shape != curr.shape or mid.dtype != curr.dtype:
@@ -900,6 +983,34 @@ class VideoProcessor(QObject):
             return self._preview_frame_gen_lerp(prev, mid, 2.0 * u)
         return self._preview_frame_gen_lerp(mid, curr, 2.0 * u - 1.0)
 
+    def _nvidia_decouple_frame(self) -> numpy.ndarray:
+        """Frame of this substep: a source frame, then the in-between frames after it.
+
+        Shows the pair before the newest one, NVIDIA_PREVIEW_LATENCY_FRAMES late:
+        the newest is still being generated while the faces are swapped. Playback
+        makes up for it with a shorter wait after the live sound starts.
+        """
+        base = self._nvidia_decouple_base
+        if base is None:
+            assert self._neural_decouple_prev is not None
+            return self._neural_decouple_prev
+        k = int(self._smooth_decouple_substep)
+        mids = self._nvidia_decouple_mids.get(self._neural_rife_applicable_gen - 1)
+        if k <= 0 or not mids:
+            return base
+        return mids[min(k, len(mids)) - 1]
+
+    def _audio_start_delay_ms(self) -> int:
+        """Head start of the live sound, less the delay the preview adds by itself."""
+        delay = float(self.main_window.control.get("LiveSoundDelayDecimalSlider"))
+        if (
+            self._preview_neural_decouple_display_active()
+            and self._preview_frame_interpolation_is_nvidia()
+            and self.fps > 0
+        ):
+            delay = max(0.0, delay - NVIDIA_PREVIEW_LATENCY_FRAMES / float(self.fps))
+        return int(delay * 1000)
+
     def _neural_decouple_on_metronome_frame(
         self,
         frame: numpy.ndarray,
@@ -907,6 +1018,7 @@ class VideoProcessor(QObject):
         profile: Any,
     ) -> None:
         now = time.perf_counter()
+        self._nvidia_decouple_base = self._neural_decouple_prev
         if self._neural_decouple_curr is not None:
             self._neural_decouple_prev = numpy.ascontiguousarray(
                 self._neural_decouple_curr
@@ -941,6 +1053,12 @@ class VideoProcessor(QObject):
             and p.ndim == 3
             and p.shape[2] == 3
         ):
+            if self._preview_frame_interpolation_is_nvidia():
+                steps = self._smooth_decouple_steps_per_frame_effective()
+                QThreadPool.globalInstance().start(
+                    _NvidiaFramegenRunnable(self, p, c, g, steps)
+                )
+                return
             ts = 1.0 / float(self._preview_steps_per_frame_base())
             mk = str(
                 self.main_window.control.get(
@@ -1003,7 +1121,7 @@ class VideoProcessor(QObject):
         ).astype(numpy.uint8)
 
     def _preview_frame_interpolation_is_neural(self) -> bool:
-        """True when Frame Interpolation uses RIFE ONNX (preview / virtual cam only)."""
+        """True when a neural model makes the frames: RIFE ONNX or NVIDIA (preview only)."""
         if not self.main_window.control.get("PreviewFrameGenEnableToggle", False):
             return False
         m = str(
@@ -1011,7 +1129,35 @@ class VideoProcessor(QObject):
                 "FrameInterpolationMethodSelection", "Linear (GPU)"
             )
         )
-        return m == "Neural (ONNX)"
+        return m in ("Neural (ONNX)", NVIDIA_FRAMEGEN_METHOD)
+
+    def _preview_frame_interpolation_is_nvidia(self) -> bool:
+        return (
+            self.main_window.control.get("FrameInterpolationMethodSelection")
+            == NVIDIA_FRAMEGEN_METHOD
+        )
+
+    def _interpolate_live_pair(
+        self, prev: numpy.ndarray, frame: numpy.ndarray, timestep: float
+    ) -> numpy.ndarray:
+        """Neural in-between frame for webcam / screen input."""
+        fe = self.main_window.models_processor.frame_enhancers
+        if self._preview_frame_interpolation_is_nvidia():
+            try:
+                return fe.get_nvidia_preview_framegen().interpolate(
+                    prev, frame, timestep
+                )
+            except Exception as e:
+                if not self._nvidia_framegen_warned:
+                    self._nvidia_framegen_warned = True
+                    print(f"[WARN] NVIDIA frame generation is not working: {e}")
+                return self._preview_frame_gen_lerp(prev, frame, timestep)
+        model_key = self.main_window.control.get(
+            "PreviewNeuralInterpolationModelSelection", "RifePreviewInterp"
+        )
+        return fe.run_rife_preview_interpolate(
+            prev, frame, timestep=timestep, model_key=str(model_key)
+        )
 
     def _get_preview_frame_gen_intermediate_count(self) -> int:
         """Blend-only ticks before full frame in coupled paths: K = S − 1 from unified steps (1–5)."""
@@ -1517,6 +1663,38 @@ class VideoProcessor(QObject):
         return VideoProcessor._preview_target_height_from_scan_control(
             dict(getattr(self.main_window, "control", {}) or {})
         )
+
+    def _input_upscaler(
+        self,
+    ) -> Optional[Callable[[numpy.ndarray, int, int], numpy.ndarray]]:
+        """How to upscale small sources, or None for the default interpolation."""
+        control = getattr(self.main_window, "control", {}) or {}
+        if control.get("GlobalInputResizeToggle", False) and control.get(
+            "GlobalInputResizeNvidiaToggle", False
+        ):
+            return self._upscale_input_frame
+        return None
+
+    def _upscale_input_frame(
+        self, frame_bgr: numpy.ndarray, width: int, height: int
+    ) -> numpy.ndarray:
+        try:
+            upscaler = self.main_window.models_processor.frame_enhancers.get_nvidia_input_upscaler(
+                self.input_upscaler_ready.emit
+            )
+            # Only exports wait for the model: the preview must not freeze meanwhile.
+            if upscaler.ready or self.recording or self.is_processing_segments:
+                return upscaler.upscale(frame_bgr, width, height)
+            upscaler.load_in_background()
+        except Exception as e:
+            if not self._input_upscale_warned:
+                self._input_upscale_warned = True
+                print(f"[WARN] Using the default input upscaling: {e}")
+        return cv2.resize(frame_bgr, (width, height), interpolation=cv2.INTER_LANCZOS4)
+
+    def _on_input_upscaler_ready(self) -> None:
+        if self.file_type == "video" and self._input_upscaler() is not None:
+            common_widget_actions.refresh_frame(self.main_window)
 
     @staticmethod
     def _preview_target_height_from_scan_control(control: dict) -> Optional[int]:
@@ -3291,6 +3469,7 @@ class VideoProcessor(QObject):
                         self.media_rotation,
                         preview_target_height=target_height,
                         seek_to_frame_first=seek_before_read,
+                        upscaler=self._input_upscaler(),
                     )
                 _t_feed_after_read = time.perf_counter()
                 if not ret:
@@ -4213,16 +4392,7 @@ class VideoProcessor(QObject):
                     self._preview_frame_gen_substep = 0
                     w0 = 1.0 / float(k_int + 1)
                     if self._preview_frame_interpolation_is_neural():
-                        _rife_key = self.main_window.control.get(
-                            "PreviewNeuralInterpolationModelSelection",
-                            "RifePreviewInterp",
-                        )
-                        frame = self.main_window.models_processor.frame_enhancers.run_rife_preview_interpolate(
-                            prev_arr,
-                            frame,
-                            timestep=float(w0),
-                            model_key=str(_rife_key),
-                        )
+                        frame = self._interpolate_live_pair(prev_arr, frame, float(w0))
                     else:
                         if self._preview_use_opengl_linear_display():
                             gpu_blend_for_view = (prev_arr, frame, float(w0))
@@ -4841,6 +5011,7 @@ class VideoProcessor(QObject):
                 self.media_rotation,
                 preview_target_height=target_height,
                 seek_to_frame_first=actual_start_frame,
+                upscaler=self._input_upscaler(),
             )
             print(f"[INFO] Sync: Initial read complete (Result: {ret}).")
 
@@ -4866,6 +5037,7 @@ class VideoProcessor(QObject):
                     self.media_rotation,
                     preview_target_height=target_height,
                     seek_to_frame_first=fallback_frame_to_try,
+                    upscaler=self._input_upscaler(),
                 )
                 print(f"[INFO] Sync: Retry read complete (Result: {ret}).")
                 if not ret:
@@ -5253,6 +5425,7 @@ class VideoProcessor(QObject):
                 self.media_rotation,
                 preview_target_height=target_height,
                 seek_to_frame_first=self.current_frame_number,
+                upscaler=self._input_upscaler(),
             )
 
             if ret and frame_bgr is not None:
@@ -5920,6 +6093,7 @@ class VideoProcessor(QObject):
             return False
 
         out_w, out_h = src_w, src_h
+        self._ffmpeg_input_upscale_size = None
         vf_filters: list[str] = []
         if resample_fps:
             vf_filters.append(f"fps={target_fps:.6f}")
@@ -5928,7 +6102,10 @@ class VideoProcessor(QObject):
             out_w, out_h = self._scaled_dimensions_for_height(
                 src_w, src_h, target_height
             )
-            if out_w != src_w or out_h != src_h:
+            if out_h > src_h and self._input_upscaler() is not None:
+                self._ffmpeg_input_upscale_size = (out_w, out_h)
+                out_w, out_h = src_w, src_h
+            elif out_w != src_w or out_h != src_h:
                 scale_flags = (
                     "lanczos+accurate_rnd+full_chroma_int"
                     if resample_fps
@@ -6037,7 +6214,16 @@ class VideoProcessor(QObject):
         frame = numpy.frombuffer(raw, dtype=numpy.uint8).reshape(
             (self.ffmpeg_input_height, self.ffmpeg_input_width, 3)
         )
-        frame = frame.copy()
+        upscale_size = getattr(self, "_ffmpeg_input_upscale_size", None)
+        if upscale_size is not None:
+            # Turned off since the stream started: keep its size, interpolate.
+            frame = (
+                self._upscale_input_frame(frame, *upscale_size)
+                if self._input_upscaler() is not None
+                else cv2.resize(frame, upscale_size, interpolation=cv2.INTER_LANCZOS4)
+            )
+        else:
+            frame = frame.copy()
         if self.media_rotation:
             frame = misc_helpers._apply_frame_rotation(frame, self.media_rotation)
         return True, frame
@@ -8416,6 +8602,11 @@ class VideoProcessor(QObject):
                 final_file_path, fps_in, mult, ctrl=ctrl
             )
             return
+        if method == NVIDIA_FRAMEGEN_METHOD:
+            self._start_rife_post_record_framegen(
+                final_file_path, fps_in, mult, engine="NVIDIA", ctrl=ctrl
+            )
+            return
 
         fps_out = min(fps_in * float(mult), 120.0)
         if fps_out <= fps_in + 1e-3:
@@ -8524,10 +8715,11 @@ class VideoProcessor(QObject):
         final_file_path: str,
         fps_in: float,
         mult: int,
+        engine: str = "RIFE",
         ctrl: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Neural frame generation (RIFE) after recording, on a background thread:
+        Neural frame generation (RIFE or NVIDIA) after recording, on a background thread:
         minutes of GPU work must not freeze the window. The saved video is only
         replaced once the interpolated file is complete.
         """
@@ -8537,21 +8729,21 @@ class VideoProcessor(QObject):
             ctrl = self.main_window.control
         if ctrl.get("HDREncodeToggle", False):
             print(
-                "[WARN] Post-record RIFE frame generation skipped: it re-encodes in SDR "
+                f"[WARN] Post-record {engine} frame generation skipped: it re-encodes in SDR "
                 "and would lose the HDR master."
             )
             return
         mult = rife_framegen.capped_multiplier(mult, fps_in)
         if mult < 2:
             print(
-                f"[INFO] Post-record RIFE frame generation skipped: {fps_in:.2f} fps "
+                f"[INFO] Post-record {engine} frame generation skipped: {fps_in:.2f} fps "
                 f"has no multiple of at least 2 up to {rife_framegen.MAX_OUTPUT_FPS:.0f} fps."
             )
             return
         metrics = self._probe_source_video_metrics(final_file_path)
         if not metrics:
             print(
-                "[WARN] Post-record RIFE frame generation: could not probe the video."
+                f"[WARN] Post-record {engine} frame generation: could not probe the video."
             )
             return
         width, height = int(metrics["width"]), int(metrics["height"])
@@ -8565,11 +8757,18 @@ class VideoProcessor(QObject):
 
         def _run() -> None:
             src = Path(final_file_path)
-            tmp_path = str(src.parent / f"{src.stem}_rife_{uuid.uuid4().hex[:8]}.mp4")
+            tmp_path = str(
+                src.parent / f"{src.stem}_framegen_{uuid.uuid4().hex[:8]}.mp4"
+            )
+            nvidia = None
             try:
                 mp = self.main_window.models_processor
                 fe = mp.frame_enhancers
-                if not mp.get_onnx_session(model_key) and not mp.load_model(model_key):
+                if engine == "NVIDIA":
+                    nvidia = fe.make_nvidia_framegen(high_quality=True)
+                elif not mp.get_onnx_session(model_key) and not mp.load_model(
+                    model_key
+                ):
                     # The interpolator would fall back to a 50% blend: worse than nothing.
                     raise RuntimeError(f"RIFE model {model_key} could not be loaded")
                 total = int(self._probe_video_duration(final_file_path) or 0)
@@ -8580,14 +8779,14 @@ class VideoProcessor(QObject):
                 def _progress(n: int) -> None:
                     if total_out and n / total_out >= next_report[0]:
                         print(
-                            f"[INFO] RIFE frame generation: {min(100, 100 * n // total_out)}% "
+                            f"[INFO] {engine} frame generation: {min(100, 100 * n // total_out)}% "
                             f"({n}/{total_out} frames, {time.perf_counter() - t0:.0f}s)"
                         )
                         next_report[0] += 0.1
 
                 print(
                     f"[INFO] Post-record frame generation: {fps_in:.4f} -> "
-                    f"{fps_in * mult:.4f} fps ({mult}x) via RIFE..."
+                    f"{fps_in * mult:.4f} fps ({mult}x) via {engine}..."
                 )
                 written = rife_framegen.run_rife_framegen(
                     final_file_path,
@@ -8596,7 +8795,9 @@ class VideoProcessor(QObject):
                     height=height,
                     fps_in=fps_in,
                     mult=mult,
-                    interpolate=lambda a, b, t: fe.run_rife_preview_interpolate(
+                    interpolate=nvidia.interpolate
+                    if nvidia is not None
+                    else lambda a, b, t: fe.run_rife_preview_interpolate(
                         a, b, t, model_key=model_key, strict=True
                     ),
                     video_encoder_args=encoder_args,
@@ -8608,10 +8809,10 @@ class VideoProcessor(QObject):
                     f"Smoothed to {fps_in * mult:.0f} fps ({written} frames, "
                     f"{time.perf_counter() - t0:.0f}s): {final_file_path}"
                 )
-                print(f"[INFO] RIFE frame generation finished. {msg}")
+                print(f"[INFO] {engine} frame generation finished. {msg}")
                 self.post_record_framegen_done.emit(True, msg)
             except Exception as e:
-                print(f"[ERROR] RIFE frame generation failed; original kept: {e}")
+                print(f"[ERROR] {engine} frame generation failed; original kept: {e}")
                 if os.path.isfile(tmp_path):
                     try:
                         os.remove(tmp_path)
@@ -8620,6 +8821,9 @@ class VideoProcessor(QObject):
                 self.post_record_framegen_done.emit(
                     False, f"Frame generation failed; the original video was kept. {e}"
                 )
+            finally:
+                if nvidia is not None:
+                    nvidia.close()
 
         threading.Thread(
             target=_worker, name="RifePostRecordFrameGen", daemon=True
@@ -9652,6 +9856,7 @@ class VideoProcessor(QObject):
             self.media_capture,
             self.media_rotation,
             preview_target_height=target_height,  # <--- Used to be None
+            upscaler=self._input_upscaler(),
         )
         if ret:
             self.current_frame = misc_helpers.bgr_uint8_to_rgb_contiguous(frame_bgr)
@@ -10257,16 +10462,14 @@ class VideoProcessor(QObject):
 
             # 2. Start video (metronome) AFTER a delay
             # This is to allow ffplay time to initialize.
-            AUDIO_STARTUP_LATENCY_MS = (
-                self.main_window.control.get("LiveSoundDelayDecimalSlider") * 1000
-            )
+            AUDIO_STARTUP_LATENCY_MS = self._audio_start_delay_ms()
             print(
                 f"[INFO] Waiting {AUDIO_STARTUP_LATENCY_MS}ms for audio to initialize..."
             )
 
             # Use the function with the clarified name
             QTimer.singleShot(
-                int(AUDIO_STARTUP_LATENCY_MS),
+                AUDIO_STARTUP_LATENCY_MS,
                 self._start_video_metronome_after_audio_delay,
             )
 

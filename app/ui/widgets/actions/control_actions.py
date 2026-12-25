@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers import detector_internal_size_ui
+from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
 import app.ui.widgets.widget_components as widget_components
 from app.processors.restorer_loader import cancel_restorer_load, get_restorer_loader
 from app.ui.widgets.actions import common_actions as common_widget_actions
@@ -861,13 +862,34 @@ def sync_rife_preview_interpolation_model(main_window: "MainWindow") -> None:
 
     if not want:
         fe.unload_rife_preview_model()
+    if not (interp_on and method == NVIDIA_FRAMEGEN_METHOD):
+        fe.unload_nvidia_preview_framegen()
+
+
+def handle_input_resize_nvidia_toggle(
+    main_window: "MainWindow", new_value: bool, _control_name: str
+) -> None:
+    """Free the upscaler when it is turned off; it loads with the next small video."""
+    if not new_value:
+        # Later: playback would load it again while ``control`` has the old value.
+        QtCore.QTimer.singleShot(
+            0,
+            main_window.models_processor.frame_enhancers.unload_nvidia_input_upscaler,
+        )
+
+
+def _sync_preview_interpolation_model_later(main_window: "MainWindow") -> None:
+    """Handlers run before ``control`` has the new value, so sync once it does."""
+    QtCore.QTimer.singleShot(
+        0, lambda: sync_rife_preview_interpolation_model(main_window)
+    )
 
 
 def handle_preview_frame_interpolation_toggle(
     main_window: "MainWindow", new_value: bool, control_name: str
 ):
     """Frame Interpolation master toggle: sync RIFE session when using Neural mode."""
-    sync_rife_preview_interpolation_model(main_window)
+    _sync_preview_interpolation_model_later(main_window)
     from app.ui.widgets.actions import graphics_view_actions
     from app.ui.widgets.actions import preview_notification_actions as _preview_notify
 
@@ -892,7 +914,7 @@ def handle_frame_interpolation_method_change(
     del control_name
     from app.ui.widgets.actions import graphics_view_actions
 
-    sync_rife_preview_interpolation_model(main_window)
+    _sync_preview_interpolation_model_later(main_window)
     if not graphics_view_actions.is_linear_preview_interpolation_method(new_method):
         graphics_view_actions.restore_video_preview_raster_viewport(main_window)
         main_window.video_processor._smooth_decouple_stop_presenter()

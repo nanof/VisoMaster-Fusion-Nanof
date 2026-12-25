@@ -14,7 +14,16 @@ from functools import wraps
 from datetime import datetime
 from pathlib import Path
 from torchvision.transforms import v2
-from typing import Dict, Mapping, Tuple, Optional, Any, Collection, Sequence
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 import threading
 import subprocess
 import json
@@ -1342,6 +1351,7 @@ def read_frame(
     seek_to_frame_first: Optional[int] = None,
     seek_msec_keypoint: bool = False,
     seek_keypoint_fps: float = 0.0,
+    upscaler: Optional[Callable[[np.ndarray, int, int], np.ndarray]] = None,
 ) -> Tuple[bool, Optional[np.ndarray]]:
     """
     Reads a single frame from the video capture object in a thread-safe manner,
@@ -1355,6 +1365,9 @@ def read_frame(
     another thread use the capture between seek and read and corrupt libavcodec
     threaded decode (e.g. ``fctx->async_lock`` assertion).
 
+    ``upscaler(frame_bgr, width, height)`` replaces the default interpolation when
+    the source is smaller than ``preview_target_height``.
+
     Set ``VISIOMASTER_PERF_READ_FRAME_DETAIL=1`` for a per-call line:
     ``cap_read_ms`` (OpenCV decode/read), ``rotate_ms``, ``resize_ms``.
     """
@@ -1365,6 +1378,7 @@ def read_frame(
 
     capture_lock = _get_capture_lock(capture_obj)
     gpu_frame_done = False
+    already_rotated = False
 
     if _read_detail:
         _t_cap0 = time.perf_counter()
@@ -1377,14 +1391,25 @@ def read_frame(
             if seek_to_frame_first is not None:
                 capture_obj.set(cv2.CAP_PROP_POS_FRAMES, int(seek_to_frame_first))
             ret, tensor_chw = capture_obj.read_gpu(
-                rotation=media_rotation, target_height=preview_target_height
+                rotation=media_rotation,
+                target_height=preview_target_height if upscaler is None else None,
             )
             frame = None
             if ret and tensor_chw is not None:
+                already_rotated = True
+                # Left to the resize step below when the upscaler has to do it.
+                gpu_frame_done = (
+                    upscaler is None
+                    or preview_target_height is None
+                    or tensor_chw.shape[1] >= preview_target_height
+                )
+                if upscaler is not None and gpu_frame_done and preview_target_height:
+                    from app.processors.video_utils.nv_video_codec import resize_gpu_chw
+
+                    tensor_chw = resize_gpu_chw(tensor_chw, int(preview_target_height))
                 frame = (
                     tensor_chw[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
                 )
-                gpu_frame_done = True
             del tensor_chw
         else:
             if seek_to_frame_first is not None:
@@ -1413,7 +1438,7 @@ def read_frame(
         return True, frame
 
     # 1. Apply rotation (if necessary)
-    if media_rotation != 0:
+    if media_rotation != 0 and not already_rotated:
         if _read_detail:
             _t_rot0 = time.perf_counter()
         frame = _apply_frame_rotation(frame, media_rotation)
@@ -1444,9 +1469,12 @@ def read_frame(
 
                 if _read_detail:
                     _t_rsz0 = time.perf_counter()
-                frame = cv2.resize(
-                    frame, (target_width, target_height), interpolation=inter_method
-                )
+                if upscaler is not None and target_height > original_height:
+                    frame = upscaler(frame, target_width, target_height)
+                else:
+                    frame = cv2.resize(
+                        frame, (target_width, target_height), interpolation=inter_method
+                    )
                 if _read_detail:
                     _rsz_ms = (time.perf_counter() - _t_rsz0) * 1000.0
         except Exception as e:

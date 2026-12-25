@@ -1126,6 +1126,7 @@ def _compact_interp_method_label(method: str) -> str:
     aliases = {
         "Linear (GPU)": "Linear GPU",
         "Neural (ONNX)": "Neural ONNX",
+        "NVIDIA (RTX 40/50)": "NVIDIA",
         "Linear (OpenGL)": "Linear GL",
         "Linear (CPU)": "Linear CPU",
     }

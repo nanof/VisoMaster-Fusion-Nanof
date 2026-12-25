@@ -2909,6 +2909,8 @@ class ModelsProcessor(QtCore.QObject):
             self.face_swappers.unload_models()
             self.frame_enhancers.unload_models()
             self.frame_enhancers.unload_rife_preview_model()
+            self.frame_enhancers.unload_nvidia_preview_framegen()
+            self.frame_enhancers.unload_nvidia_input_upscaler()
             self.face_editors.unload_models()
             self.perform_recast.unload_models()
             self.unload_musetalk()

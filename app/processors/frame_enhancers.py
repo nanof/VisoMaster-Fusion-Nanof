@@ -1,11 +1,14 @@
 import math
+import threading
 from collections import OrderedDict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import torch
 import torch.nn.functional as F
 import numpy as np
 from torchvision.transforms import v2
+from app.helpers.nvidia_framegen import NvidiaFrameGenerator
+from app.helpers.nvidia_upscale import NvidiaUpscaler
 from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
@@ -38,6 +41,12 @@ class FrameEnhancers:
         self.models_processor = models_processor
         self.current_enhancer_model = None  # Tracks the currently active enhancer model
         self.current_rife_preview_model: str | None = None
+        # Preview frame generation with the optional nvidia-vfx package.
+        self._nvidia_framegen: NvidiaFrameGenerator | None = None
+        self._nvidia_framegen_lock = threading.Lock()
+        # Upscaler for sources smaller than the input resolution target.
+        self._nvidia_upscaler: NvidiaUpscaler | None = None
+        self._nvidia_upscaler_lock = threading.Lock()
         self.model_map = {
             # Maps user-facing names to internal model keys (used in models_processor)
             "RealEsrgan-x2-Plus": "RealEsrganx2Plus",
@@ -95,6 +104,39 @@ class FrameEnhancers:
                 if self.models_processor.get_onnx_session(name):
                     self.models_processor.unload_model(name)
             self.current_rife_preview_model = None
+
+    def make_nvidia_framegen(self, high_quality: bool = False) -> NvidiaFrameGenerator:
+        device = torch.device(self.models_processor.get_effective_torch_device())
+        return NvidiaFrameGenerator(high_quality, device.index or 0)
+
+    def get_nvidia_input_upscaler(
+        self, on_ready: Callable[[], None] | None = None
+    ) -> NvidiaUpscaler:
+        with self._nvidia_upscaler_lock:
+            if self._nvidia_upscaler is None:
+                device = torch.device(
+                    self.models_processor.get_effective_torch_device()
+                )
+                self._nvidia_upscaler = NvidiaUpscaler(device.index or 0, on_ready)
+            return self._nvidia_upscaler
+
+    def unload_nvidia_input_upscaler(self) -> None:
+        with self._nvidia_upscaler_lock:
+            upscaler, self._nvidia_upscaler = self._nvidia_upscaler, None
+        if upscaler is not None:
+            upscaler.close()
+
+    def get_nvidia_preview_framegen(self) -> NvidiaFrameGenerator:
+        with self._nvidia_framegen_lock:
+            if self._nvidia_framegen is None:
+                self._nvidia_framegen = self.make_nvidia_framegen()
+            return self._nvidia_framegen
+
+    def unload_nvidia_preview_framegen(self) -> None:
+        with self._nvidia_framegen_lock:
+            framegen, self._nvidia_framegen = self._nvidia_framegen, None
+        if framegen is not None:
+            framegen.close()
 
     def _enhancer_output_ort_dtype(self, internal_model_key: str) -> torch.dtype:
         """First ONNX output dtype for an enhancer internal key, or float32 if unavailable."""

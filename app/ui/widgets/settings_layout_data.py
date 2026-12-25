@@ -1,3 +1,4 @@
+from app.helpers import nvidia_framegen
 from app.ui.widgets.actions import control_actions
 from app.ui.widgets.actions import graphics_view_actions
 from app.ui.widgets.actions import pipeline_profile_actions as pprofile_settings
@@ -8,6 +9,28 @@ _PIPELINE_PROFILE_ACTIVE_OPTIONS = (
     pprofile_settings.PIPELINE_PROFILE_DISPLAY_MODE_OVERLAY,
     pprofile_settings.PIPELINE_PROFILE_DISPLAY_MODE_DOCK,
     pprofile_settings.PIPELINE_PROFILE_DISPLAY_MODE_BOTH,
+)
+
+# nvidia-vfx is optional: offer its method only where it can run.
+_NVIDIA_FRAMEGEN_OPTION = (
+    (nvidia_framegen.NVIDIA_FRAMEGEN_METHOD,) if nvidia_framegen.is_available() else ()
+)
+
+_NVIDIA_INPUT_UPSCALE_CONTROL: dict[str, Any] = (
+    {
+        "GlobalInputResizeNvidiaToggle": {
+            "level": 2,
+            "label": "Upscale Small Videos with NVIDIA AI",
+            "default": False,
+            "parentToggle": "GlobalInputResizeToggle",
+            "requiredToggleValue": True,
+            "help": "When the video is smaller than Input Resolution Target, enlarge it with NVIDIA Video Super Resolution instead of plain interpolation: sharper background, hair and clothes, and fewer compression artifacts. Swapped faces barely change when a face restorer is on. Videos that are already that size or larger are not affected. Needs an RTX GPU.",
+            "exec_function": control_actions.handle_input_resize_nvidia_toggle,
+            "exec_function_args": ["GlobalInputResizeNvidiaToggle"],
+        }
+    }
+    if nvidia_framegen.is_available()
+    else {}
 )
 
 EXPERIMENTAL_SETTINGS_CONTROL_KEYS = frozenset(
@@ -392,6 +415,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "requiredToggleValue": True,
             "help": "Target height in lines (240p–2160p). The aspect ratio is preserved.",
         },
+        **_NVIDIA_INPUT_UPSCALE_CONTROL,
         "RecordOutputDecoupleResizeToggle": {
             "level": 2,
             "label": "Record output at different resolution (preview vs file)",
@@ -976,13 +1000,15 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         "FrameInterpolationMethodSelection": {
             "level": 2,
             "label": "Interpolation method",
-            "options": ["Linear (GPU)", "Neural (ONNX)"],
+            "options": ["Linear (GPU)", "Neural (ONNX)", *_NVIDIA_FRAMEGEN_OPTION],
             "default": "Linear (GPU)",
             "parentToggle": "PreviewFrameGenEnableToggle",
             "requiredToggleValue": True,
             "help": "Linear (GPU): OpenGL decoupled preview (steps per frame below). Virtual cam off "
             "(needs a CPU frame path). Neural (ONNX): RIFE off the GUI thread with the same step cadence; "
-            "GPU-heavy; same preview/virtual-cam scope, not written to recording files.",
+            "GPU-heavy; same preview/virtual-cam scope, not written to recording files. "
+            "NVIDIA (RTX 40/50): real in-between frames, several times faster than RIFE; the picture "
+            "is shown two video frames later and Live Sound is adjusted to match. Only listed when the optional nvidia-vfx package is installed.",
             "exec_function": control_actions.handle_frame_interpolation_method_change,
             "exec_function_args": ["FrameInterpolationMethodSelection"],
         },
@@ -1279,7 +1305,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
         "PostRecordFrameGenMethodSelection": {
             "level": 2,
             "label": "Frame-gen method",
-            "options": ["FFmpeg minterpolate", "RIFE (GPU)"],
+            "options": ["FFmpeg minterpolate", "RIFE (GPU)", *_NVIDIA_FRAMEGEN_OPTION],
             "default": "FFmpeg minterpolate",
             "parentToggle": "PostRecordFrameGenEnableToggle",
             "requiredToggleValue": True,
@@ -1287,8 +1313,9 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "blocks the app while it runs. RIFE (GPU): neural interpolation with the preview's RIFE "
             "model; similar quality in tests and about 4-6x faster, runs in the background and "
             "replaces the file when done (re-encodes with hevc_nvenc at the recording quality). "
-            "Needs about 4-5 GB of free VRAM. Skipped for HDR recordings. Scene cuts are repeated, "
-            "not blended.",
+            "Needs about 4-5 GB of free VRAM. NVIDIA (RTX 40/50): like RIFE but faster and sharper, with "
+            "1-2 GB of VRAM; only listed when the optional nvidia-vfx package is installed. "
+            "Both are skipped for HDR recordings and repeat scene cuts instead of blending them.",
         },
         "PostRecordFrameGenFPSMultSelection": {
             "level": 2,
