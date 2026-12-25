@@ -990,7 +990,18 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function": control_actions.handle_hair_matting_state_change,
             "exec_function_args": ["HairMattingEnableToggle"],
             "default": False,
-            "help": "Combines FaceParser semantic hair labels with MODNet portrait alpha to protect target hair before blending. Requires both models.",
+            "help": "Finds the target's hair with FaceParser, optionally trimmed by MODNet portrait alpha, and protects it before blending.",
+        },
+        "HairMattingSourceSelection": {
+            "level": 2,
+            "label": "Hair Detection",
+            "options": ["FaceParser + MODNet", "FaceParser only"],
+            "default": "FaceParser + MODNet",
+            "parentToggle": "HairMattingEnableToggle",
+            "requiredToggleValue": True,
+            "exec_function": control_actions.handle_hair_matting_state_change,
+            "exec_function_args": ["HairMattingSourceSelection"],
+            "help": "FaceParser + MODNet: MODNet trims the hair found by FaceParser, which softens its outline but can lose real hair in dark scenes or animation. FaceParser only: keeps all the hair FaceParser finds, without loading MODNet; steadier in those scenes and slightly faster.",
         },
         "HairMattingModeSelection": {
             "level": 2,
@@ -1024,6 +1035,8 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "step": 1,
             "parentToggle": "HairMattingEnableToggle",
             "requiredToggleValue": True,
+            "parentSelection": "HairMattingSourceSelection",
+            "requiredSelectionValue": "FaceParser + MODNet",
             "help": "MODNet alpha below this is treated as background. Raise it if skin/background is being mistaken for hair; lower it to catch faint strands.",
         },
         "HairMattingFaceDilationSlider": {

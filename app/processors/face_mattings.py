@@ -1,4 +1,4 @@
-"""Semantic target-hair protection using FaceParser labels and MODNet alpha."""
+"""Semantic target-hair protection using FaceParser labels and optional MODNet alpha."""
 
 from typing import TYPE_CHECKING
 
@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 MODNET_MODEL_NAME = "MODNet"
 _MODNET_INPUT_SIZE = 512
+HAIR_MATTING_FACEPARSER_ONLY = "FaceParser only"
 
 
 class FaceMattings:
@@ -208,8 +209,9 @@ class FaceMattings:
         parameters: dict,
     ) -> torch.Tensor:
         """
-        Adjusts a 512-space swap mask using the MODNet hair region of the
-        aligned target crop.
+        Adjusts a 512-space swap mask using the hair region of the aligned
+        target crop. "FaceParser only" keeps the whole parsed hair region;
+        otherwise MODNet alpha trims it.
 
         Args:
             swap_mask: (1, 512, 512) float swap mask at its final pipeline stage.
@@ -230,30 +232,36 @@ class FaceMattings:
                 or not torch.isfinite(swap_mask).all()
             ):
                 return swap_mask
-            matte = self.run_modnet(target_face_crop)
-            if matte is None or matte.ndim != 3 or matte.shape[0] != 1:
-                return swap_mask
-            if not torch.isfinite(matte).all():
-                return swap_mask
-            matte = matte.to(device=swap_mask.device, dtype=torch.float32)
-            matte = F.interpolate(
-                matte.unsqueeze(0),
-                size=swap_mask.shape[-2:],
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(0)
+            if (
+                parameters.get("HairMattingSourceSelection")
+                == HAIR_MATTING_FACEPARSER_ONLY
+            ):
+                # The threshold belongs to MODNet's alpha: at 100% it would
+                # cancel even a fully opaque matte.
+                matte = torch.ones_like(swap_mask, dtype=torch.float32)
+                threshold = 0.0
+            else:
+                matte = self.run_modnet(target_face_crop)
+                if matte is None or matte.ndim != 3 or matte.shape[0] != 1:
+                    return swap_mask
+                if not torch.isfinite(matte).all():
+                    return swap_mask
+                matte = matte.to(device=swap_mask.device, dtype=torch.float32)
+                matte = F.interpolate(
+                    matte.unsqueeze(0),
+                    size=swap_mask.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(0)
+                threshold = float(parameters.get("HairMattingThresholdSlider", 40))
+                threshold = max(0, min(1, threshold / 100))
             labels = self.run_hair_labels(target_face_crop)
             if labels.ndim != 2 or not torch.isfinite(labels).all():
                 return swap_mask
             hair = self.compute_hair_region(
                 matte,
                 labels.to(swap_mask.device),
-                threshold=max(
-                    0,
-                    min(
-                        1, float(parameters.get("HairMattingThresholdSlider", 40)) / 100
-                    ),
-                ),
+                threshold=threshold,
                 face_dilation_px=int(
                     parameters.get("HairMattingFaceDilationSlider", 12)
                 ),

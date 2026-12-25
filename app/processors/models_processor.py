@@ -3308,6 +3308,8 @@ class ModelsProcessor(QtCore.QObject):
                 if hasattr(source, "data") and isinstance(source.data, dict):
                     data = source.data
                 if hasattr(data, "get") and _is_truthy(data.get(target_key, False)):
+                    if toggle.unless and data.get(toggle.unless[0]) == toggle.unless[1]:
+                        continue
                     return True
         return False
 

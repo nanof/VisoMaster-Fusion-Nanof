@@ -6,8 +6,13 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from app.processors.face_mattings import FaceMattings
+# common_actions first, as the app does: control_actions alone hits an import cycle.
+import app.ui.widgets.actions.common_actions  # noqa: F401
+from app.processors.face_mattings import HAIR_MATTING_FACEPARSER_ONLY, FaceMattings
 from app.processors.models_processor import ModelsProcessor
+from app.ui.widgets.actions import control_actions
+from app.ui.widgets.models_toggle_data import MODELS_TOGGLE_MAP
+from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
 
 
 def setup():
@@ -151,6 +156,61 @@ def test_shared_model_liveness():
     assert mp.is_model_active_in_ui("FaceParser")
     mp.main_window.parameters["a"]["HairMattingEnableToggle"] = True
     assert mp.is_model_active_in_ui("MODNet")
+
+
+def test_faceparser_only_keeps_all_parsed_hair_without_modnet():
+    fm = setup()
+    fm.run_modnet = MagicMock()
+    labels = torch.zeros(64, 64, dtype=torch.long)
+    labels[:20] = 17
+    fm.run_hair_labels = lambda _: labels
+    out = fm.apply_hair_matting(
+        torch.ones(1, 64, 64),
+        torch.zeros(3, 64, 64),
+        {
+            "HairMattingSourceSelection": "FaceParser only",
+            "HairMattingThresholdSlider": 100,
+            "HairMattingFaceDilationSlider": 0,
+            "HairMattingFeatherSlider": 0,
+        },
+    )
+    fm.run_modnet.assert_not_called()
+    assert torch.all(out[0, :20] == 0) and torch.all(out[0, 20:] == 1)
+
+
+def test_faceparser_only_releases_modnet_unless_another_face_uses_it():
+    mp = ModelsProcessor.__new__(ModelsProcessor)
+    only = {
+        "HairMattingEnableToggle": True,
+        "HairMattingSourceSelection": "FaceParser only",
+    }
+    mp.main_window = SimpleNamespace(
+        default_parameters={}, control={}, parameters={"a": only}
+    )
+    mp.unload_model = MagicMock()
+    window = SimpleNamespace(models_processor=mp)
+    change = (window, "FaceParser only", "HairMattingSourceSelection")
+
+    control_actions.handle_hair_matting_state_change(*change)
+    mp.unload_model.assert_called_once_with("MODNet")
+
+    mp.unload_model.reset_mock()
+    mp.main_window.parameters["b"] = {"HairMattingEnableToggle": True}
+    control_actions.handle_hair_matting_state_change(*change)
+    mp.unload_model.assert_not_called()
+
+
+def test_hair_detection_option_matches_the_code():
+    group = SWAPPER_LAYOUT_DATA["Hair Matting (MODNet)"]
+    source = group["HairMattingSourceSelection"]
+    assert HAIR_MATTING_FACEPARSER_ONLY in source["options"]
+    assert source["default"] != HAIR_MATTING_FACEPARSER_ONLY
+    assert MODELS_TOGGLE_MAP["MODNet"][0].unless == (
+        "HairMattingSourceSelection",
+        HAIR_MATTING_FACEPARSER_ONLY,
+    )
+    threshold = group["HairMattingThresholdSlider"]
+    assert threshold["requiredSelectionValue"] == source["default"]
 
 
 def test_clear_reload_tracking():

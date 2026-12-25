@@ -3,7 +3,7 @@ Mapping registry linking AI models (ONNX/PyTorch) to their respective UI toggles
 Used by the ModelsProcessor.
 """
 
-from typing import List, Dict
+from typing import Dict, List, Optional, Tuple
 from enum import Enum
 from dataclasses import dataclass
 
@@ -17,6 +17,8 @@ class ToggleScope(Enum):
 class ToggleDef:
     key: str
     scope: ToggleScope
+    # (selection key, value) that makes the model unnecessary even with the toggle on.
+    unless: Optional[Tuple[str, str]] = None
 
 
 # Centralized dictionary mapping exact model_name (from models_data.py) to UI toggle definitions.
@@ -24,7 +26,13 @@ class ToggleDef:
 # Models missing from this list (like Core Detectors, Swappers, ArcFace or facial landmarks)
 # are considered always active if requested, bypassing the UI state check.
 MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
-    "MODNet": [ToggleDef("HairMattingEnableToggle", ToggleScope.PER_FACE)],
+    "MODNet": [
+        ToggleDef(
+            "HairMattingEnableToggle",
+            ToggleScope.PER_FACE,
+            unless=("HairMattingSourceSelection", "FaceParser only"),
+        )
+    ],
     # --- DENOISERS (ReF-LDM UNet & VAEs) ---
     "RefLDMVAEEncoder": [
         ToggleDef("DenoiserUNetEnableBeforeRestorersToggle", ToggleScope.GLOBAL),

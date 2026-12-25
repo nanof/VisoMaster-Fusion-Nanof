@@ -556,7 +556,7 @@ def handle_denoiser_state_change(
 
 def handle_hair_matting_state_change(main_window, new_value, control_name):
     """Release MODNet and FaceParser only when no face still requests them."""
-    if not new_value:
+    if not new_value or control_name == "HairMattingSourceSelection":
         for name in ("MODNet", "FaceParser"):
             if not main_window.models_processor.is_model_active_in_ui(name):
                 main_window.models_processor.unload_model(name)
