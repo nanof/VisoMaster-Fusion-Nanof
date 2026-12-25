@@ -72,6 +72,7 @@ class FaceAntiFlicker:
         frame_number: int,
         boxes: Optional[Sequence[NormBox]],
         strength: float,
+        previous: Optional[int] = None,
     ) -> np.ndarray:
         """Smooth the face regions of ``frame`` against the previous output.
 
@@ -82,7 +83,11 @@ class FaceAntiFlicker:
         not a restart: the previous frame is whole, and the photometric gate shuts
         wherever the previous content does not match.
 
+        ``previous`` is the frame that comes before this one when the source skips
+        some (default: ``frame_number - 1``).
         """
+        if previous is None:
+            previous = frame_number - 1
         if strength <= 0 or boxes is None or frame.ndim != 3:
             self.reset()
             return frame
@@ -92,7 +97,7 @@ class FaceAntiFlicker:
             prev is None
             or prev.shape != frame.shape
             or self._prev_fn is None
-            or frame_number != self._prev_fn + 1
+            or previous != self._prev_fn
             or not boxes
             or _mad(prev, frame) > SCENE_CUT_MAD
         ):
@@ -226,21 +231,37 @@ class OrderedAntiFlicker:
         self._next = None
         self._executor.submit(self.antiflicker.reset)
 
-    def _job(self, generation: int, frame, fn, boxes, strength):
+    def _job(self, generation: int, frame, fn, boxes, strength, previous):
         if generation != self._generation:
             return None
-        return self.antiflicker.apply(frame, fn, boxes, strength)
+        if previous is None:
+            return self.antiflicker.apply(frame, fn, boxes, strength)
+        return self.antiflicker.apply(frame, fn, boxes, strength, previous)
 
-    def submit(self, fn: int, frame: np.ndarray, boxes, strength) -> Future:
+    def submit(
+        self,
+        fn: int,
+        frame: np.ndarray,
+        boxes,
+        strength,
+        previous: Optional[int] = None,
+    ) -> Future:
         """Queue frame ``fn``; ``frame`` is written in place by the worker."""
         fut = self._executor.submit(
-            self._job, self._generation, frame, fn, boxes, strength
+            self._job, self._generation, frame, fn, boxes, strength, previous
         )
         self._futures[fn] = fut
         self._next = fn + 1
         return fut
 
-    def result(self, fn: int, frame: np.ndarray, boxes, strength) -> np.ndarray:
+    def result(
+        self,
+        fn: int,
+        frame: np.ndarray,
+        boxes,
+        strength,
+        previous: Optional[int] = None,
+    ) -> np.ndarray:
         """Smoothed frame ``fn``, from the prefetched job or computed now.
 
         Blocks until the job is done: the worker writes into the frame, which is
@@ -252,10 +273,11 @@ class OrderedAntiFlicker:
             self._futures.pop(k)
         fut = self._futures.pop(fn, None)
         if fut is None:
-            if self._futures or (self._next is not None and fn != self._next):
+            follows = fn if previous is None else previous + 1
+            if self._futures or (self._next is not None and follows != self._next):
                 # A jump (e.g. back to an earlier frame): queued work is stale.
                 self.invalidate()
-            fut = self.submit(fn, frame, boxes, strength)
+            fut = self.submit(fn, frame, boxes, strength, previous)
             self._futures.pop(fn, None)
         out = fut.result()
         return frame if out is None else out

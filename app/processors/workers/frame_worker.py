@@ -2544,7 +2544,9 @@ class FrameWorker(threading.Thread):
             _last_frame_no_vr = self.last_processed_frame_number_vr
         if (
             len(_last_detected_vr) > 0
-            and self.frame_number % _vr_detection_interval != 0
+            and not self.video_processor.frame_reaches_multiple(
+                self.frame_number, _vr_detection_interval
+            )
             and self.frame_number == _last_frame_no_vr + 1
         ):
             _previous_faces_vr = _last_detected_vr
@@ -2661,7 +2663,9 @@ class FrameWorker(threading.Thread):
         # running 24 full inference passes every frame, which causes major slowdowns.
         _is_detection_keyframe = (
             _vr_detection_interval <= 1
-            or self.frame_number % _vr_detection_interval == 0
+            or self.video_processor.frame_reaches_multiple(
+                self.frame_number, _vr_detection_interval
+            )
         )
         if control.get("VR180TileDetectionToggle", False) and _is_detection_keyframe:
             _tile_bboxes = self._detect_faces_vr_tiled(

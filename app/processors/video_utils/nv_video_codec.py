@@ -533,6 +533,33 @@ class NvVideoCapture:
                 )
                 return False, None
 
+    def skip(self, count: int) -> int:
+        """Decode and discard up to ``count`` frames; returns how many were passed.
+
+        Far cheaper than a seek for short distances: a seek decodes again from the
+        previous keyframe.
+        """
+        done = 0
+        with self._lock:
+            if self._closed or self._decoder is None or self._seek_past_eof:
+                return 0
+            try:
+                if self._needs_seek:
+                    self._decoder.seek_to_index(self._pos)
+                    self._needs_seek = False
+                with torch.cuda.stream(self._stream):
+                    while done < count:
+                        batch = self._decoder.get_batch_frames(min(16, count - done))
+                        got = len(batch) if batch else 0
+                        del batch
+                        if got == 0:
+                            break
+                        done += got
+                        self._pos += got
+            except Exception as e:
+                print(f"[WARN] NvVideoCapture.skip failed at frame {self._pos}: {e}")
+        return done
+
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         """``cv2.VideoCapture.read()`` compatibility returning CPU BGR uint8."""
         with self._lock:

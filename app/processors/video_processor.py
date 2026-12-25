@@ -12,6 +12,7 @@ from typing import (
     Optional,
     Tuple,
     cast,
+    Sequence,
 )
 import time
 import subprocess
@@ -211,6 +212,8 @@ _ISSUE_SCAN_CONTROL_ALLOWLIST = frozenset(
 
 # Preview refresh interval while recording; every frame is still written to the file.
 EXPORT_PREVIEW_INTERVAL_SEC = 0.1
+# Preview: most source time to skip at once when processing is slower than the clip.
+PREVIEW_MAX_SKIP_SEC = 1.0
 TAIL_TOLERANCE = 30  # BUG-07: 10 was too tight — codec trailing B-frames can cause read
 # failures in the last ~10 frames on H.264/H.265 content, dropping valid end frames.
 MAX_CONSECUTIVE_ERRORS = (
@@ -545,6 +548,21 @@ class VideoProcessor(QObject):
         self._playback_use_wall_clock: bool = False
         self._playback_clock_t0: float = 0.0
         self._playback_clock_anchor_frame: int = 0
+        # Without live sound the clock starts when the first frame is shown.
+        self._playback_clock_wait_first_frame: bool = False
+        # Preview frames skipped to keep up with the clock: fed frame -> the frame
+        # fed before it, and the other way round. Only holds the gaps.
+        self._playback_gap_prev: dict[int, int] = {}
+        self._playback_gap_next: dict[int, int] = {}
+        self._playback_last_fed: int | None = None
+        self._playback_feed_times: dict[int, float] = {}
+        self._playback_latency_sec: float = 0.0
+        self._playback_catchup_until: float = 0.0
+        # Source frames that go by between two reads, and the unrounded position.
+        self._playback_stride: float = 1.0
+        self._playback_ideal_frame: float = 0.0
+        self._playback_last_read_t: float = 0.0
+        self._playback_shown_gap: int = 1
         # Optional: derive wall-clock target from ffplay start + file fps * atempo (preview + live sound)
         self._wall_clock_use_audio_file_rate: bool = False
         self._audio_sync_wall_t0: float = 0.0
@@ -1241,7 +1259,9 @@ class VideoProcessor(QObject):
             return frame
 
         if not is_live_stream:
-            if prev_fn is not None and frame_number_to_display != prev_fn + 1:
+            if prev_fn is not None and prev_fn != self._frame_fed_before(
+                frame_number_to_display
+            ):
                 self._enhancer_temporal_prev_frame = frame.copy()
                 self._enhancer_temporal_prev_fn = frame_number_to_display
                 return frame
@@ -1296,13 +1316,18 @@ class VideoProcessor(QObject):
             return
         while True:
             fn = self._face_antiflicker.next_frame
-            if fn is None or fn not in self.frames_to_display:
+            if fn is None:
+                return
+            previous = fn - 1
+            fn = self._playback_gap_next.get(previous, fn)
+            if fn not in self.frames_to_display:
                 return
             self._face_antiflicker.submit(
                 fn,
                 self.frames_to_display[fn],
                 self.frame_face_boxes.pop(fn, None),
                 strength,
+                previous,
             )
 
     def _apply_face_antiflicker(
@@ -1327,7 +1352,11 @@ class VideoProcessor(QObject):
             return frame
         try:
             out = self._face_antiflicker.result(
-                frame_number_to_display, frame, boxes, strength
+                frame_number_to_display,
+                frame,
+                boxes,
+                strength,
+                self._frame_fed_before(frame_number_to_display),
             )
         except Exception as e:
             print(f"[WARN] Face anti-flicker failed, frame left as is: {e}")
@@ -1340,6 +1369,7 @@ class VideoProcessor(QObject):
     def store_frame_to_display(self, frame_number, frame, profile=None):
         """Slot to store a processed video/image frame from a worker."""
 
+        self._note_preview_frame_ready(frame_number)
         # Drop stale frames arriving late from slower threads if we already scrubbed or played past them.
         # This prevents RAM bloat and keeps the metronome buffer clean.
         draining_tail = self._is_draining_tail()
@@ -1534,6 +1564,10 @@ class VideoProcessor(QObject):
                     )
                     with self.state_lock:
                         self.next_frame_to_display = self._playback_clock_anchor_frame
+                    # Loading models must not count as playback time.
+                    self._playback_clock_wait_first_frame = (
+                        not self.main_window.liveSoundButton.isChecked()
+                    )
             else:
                 self._playback_clock_t0 = 0.0
                 self._wall_clock_use_audio_file_rate = False
@@ -1571,7 +1605,10 @@ class VideoProcessor(QObject):
         if self.main_window.control.get("PreviewFrameGenEnableToggle", False):
             if self._preview_any_decouple_display_active():
                 # S substeps per processed frame (same clock as linear K+1, but buffer advances once per S ticks).
-                step_sec /= float(self._smooth_decouple_steps_per_frame_effective())
+                # A step lasts longer when source frames are skipped to keep up.
+                step_sec *= self._playback_shown_gap / float(
+                    self._smooth_decouple_steps_per_frame_effective()
+                )
             else:
                 k = self._get_preview_frame_gen_intermediate_count()
                 step_sec /= float(k + 1)
@@ -2364,9 +2401,8 @@ class VideoProcessor(QObject):
             )
             previous_faces_arg = None
 
-            if (
-                len(self.last_detected_faces) > 0
-                and frame_number % detection_interval != 0
+            if len(self.last_detected_faces) > 0 and not self.frame_reaches_multiple(
+                frame_number, detection_interval
             ):
                 previous_faces_arg = self.last_detected_faces
             # Must use cuda:N (primary GPU), not bare "cuda" — otherwise PyTorch defaults to cuda:0
@@ -3147,6 +3183,7 @@ class VideoProcessor(QObject):
             "GlobalInputResizeSizeSelection", "720p"
         )
         cached_target_height = self._get_target_input_height()
+        self._reset_playback_catchup()
 
         while stop_flag_check():
             try:
@@ -3295,6 +3332,17 @@ class VideoProcessor(QObject):
                 if in_flight_frames >= self.max_display_buffer_size:
                     time.sleep(0.005)  # Wait 5ms (buffer full)
                     continue
+                if (
+                    self._total_frame_queue_size() + _raw_sz
+                    >= self._preview_queue_limit()
+                ):
+                    time.sleep(0.002)
+                    continue
+
+                # 2a. Preview slower than the clip: skip source frames instead of
+                # playing in slow motion.
+                if seek_before_read is None:
+                    self._skip_input_to_playback_clock()
 
                 # 2b. Audio-master preview: seek read position toward the ffplay timeline
                 # when processing cannot keep up; otherwise preview stays in slow motion while
@@ -3646,6 +3694,7 @@ class VideoProcessor(QObject):
                     pipeline_rgb = frame_rgb
                     task_logical = frame_num_to_process
                     task_display = frame_num_to_process
+                    self._note_preview_frame_fed(frame_num_to_process)
                 raw_task = (
                     task_logical,
                     task_display,
@@ -3964,6 +4013,12 @@ class VideoProcessor(QObject):
             self._clear_frames_to_display_and_profiles()
         self._clear_frame_and_raw_queues()
         self._clear_sequential_detection_feed_state()
+        self._reset_playback_catchup()
+        if self._playback_use_wall_clock and not self._wall_clock_use_audio_file_rate:
+            # The clock counts from the new position, when its first frame shows.
+            self._playback_clock_t0 = time.perf_counter()
+            self._playback_clock_anchor_frame = int(processing_frame)
+            self._playback_clock_wait_first_frame = True
         if self._using_ffmpeg_sequential_input():
             if not self._restart_preview_fps_cap_stream(
                 int(processing_frame), target_height
@@ -3994,6 +4049,194 @@ class VideoProcessor(QObject):
         if max_fn < 0:
             max_fn = fn
         return max(0, min(fn, max_fn))
+
+    def _frame_fed_before(self, frame_number: int) -> int:
+        """The frame that went through the pipeline before this one."""
+        return self._playback_gap_prev.get(frame_number, frame_number - 1)
+
+    def frame_reaches_multiple(self, frame_number: int, interval: int) -> bool:
+        """True once every ``interval`` source frames, also when some are skipped."""
+        if interval <= 1:
+            return True
+        before = self._frame_fed_before(frame_number)
+        return frame_number // interval != before // interval
+
+    def _reset_playback_catchup(self) -> None:
+        self._playback_gap_prev.clear()
+        self._playback_gap_next.clear()
+        self._playback_feed_times.clear()
+        self._playback_last_fed = None
+        self._playback_latency_sec = 0.0
+        self._playback_catchup_until = 0.0
+        self._playback_stride = 1.0
+        self._playback_ideal_frame = 0.0
+        self._playback_last_read_t = 0.0
+        self._playback_shown_gap = 1
+
+    def _is_plain_preview_playback(self) -> bool:
+        return (
+            self.file_type == "video"
+            and not self.recording
+            and not self.is_processing_segments
+            and not self._playback_benchmark_same_frame_active
+        )
+
+    def _preview_queue_limit(self) -> int:
+        """Frames allowed to wait for a worker.
+
+        A long queue adds seconds of delay when processing is slower than the clip,
+        and those frames would be shown late or not at all.
+        """
+        if not self._is_plain_preview_playback() or (
+            not self.playback_started
+            and self.main_window.control.get("VideoPlaybackBufferingToggle", False)
+        ):
+            return self.max_display_buffer_size
+        if time.perf_counter() < self._playback_catchup_until:
+            return 3  # Enough to keep the workers busy.
+        return max(self.num_threads, len(self.worker_threads)) + 2
+
+    def _note_preview_frame_fed(self, frame_number: int) -> None:
+        last = self._playback_last_fed
+        self._playback_last_fed = frame_number
+        if not self._is_plain_preview_playback():
+            return
+        if last is not None and frame_number > last + 1:
+            self._playback_gap_prev[frame_number] = last
+            self._playback_gap_next[last] = frame_number
+        else:
+            self._playback_gap_prev.pop(frame_number, None)
+            if last is not None:
+                self._playback_gap_next.pop(last, None)
+        self._playback_feed_times[frame_number] = time.perf_counter()
+        for table in (
+            self._playback_gap_prev,
+            self._playback_gap_next,
+            self._playback_feed_times,
+        ):
+            while len(table) > 512:
+                table.pop(next(iter(table)), None)
+
+    def _note_preview_frame_ready(self, frame_number: int) -> None:
+        """Measure how long a frame takes from the reader to the display buffer."""
+        fed_at = self._playback_feed_times.pop(frame_number, None)
+        if (
+            fed_at is None
+            or self._playback_clock_wait_first_frame
+            or fed_at < self._playback_clock_t0
+        ):
+            return  # Includes the time spent loading models.
+        latency = time.perf_counter() - fed_at
+        ema = self._playback_latency_sec
+        self._playback_latency_sec = (
+            latency if ema <= 0.0 else 0.85 * ema + 0.15 * latency
+        )
+
+    @staticmethod
+    def playback_catchup_frame(
+        current: int,
+        clock_frame: int,
+        lead_frames: int,
+        *,
+        catching_up: bool,
+        stride: float = 1.0,
+        ideal_frame: float = 0.0,
+        limits: Sequence[int] = (),
+    ) -> int:
+        """Next frame to read so that the preview follows the clock.
+
+        Nothing is skipped until reading falls behind the clock. From then on the
+        reader aims ``lead_frames`` ahead, so frames are ready when they are due.
+        Reads come in bursts (workers finish together), so the frames are spread
+        ``stride`` apart from ``ideal_frame`` instead of all being the newest one.
+        ``limits`` are frames that must not be jumped over.
+        """
+        if current >= clock_frame and not catching_up:
+            return current
+        target = clock_frame + max(0, lead_frames)
+        if catching_up:
+            target = max(target, min(round(ideal_frame), target + round(6 * stride)))
+        for limit in limits:
+            if limit >= current:
+                target = min(target, limit)
+        return max(current, target)
+
+    def _skip_input_to_playback_clock(self) -> None:
+        """Discard source frames that processing has no time for (preview only)."""
+        if (
+            not self._is_plain_preview_playback()
+            or not self._playback_use_wall_clock
+            or self._playback_clock_t0 <= 0.0
+            or self._playback_clock_wait_first_frame
+            or (self.is_playing_segments and self._wall_clock_use_audio_file_rate)
+        ):
+            return
+        now = time.perf_counter()
+        current = int(self.current_frame_number)
+        clock_frame = self._expected_frame_from_wall_clock()
+        rate = float(self.fps) if self.fps > 0 else 30.0
+        if (
+            clock_frame - current > PREVIEW_MAX_SKIP_SEC * 2 * rate
+            and not self.main_window.liveSoundButton.isChecked()
+        ):
+            # Even reading is slower than the clip: skipping more cannot help.
+            self._playback_clock_t0 = now
+            self._playback_clock_anchor_frame = current
+            return
+        limits = [
+            int(self.max_frame_number),
+            current + max(1, int(rate * PREVIEW_MAX_SKIP_SEC)),
+        ]
+        if self.is_playing_segments and self._playback_segment_end is not None:
+            limits.append(int(self._playback_segment_end))
+        if not self._used_ffmpeg_cap:
+            # With an FPS cap, the marker lookup already covers skipped frames.
+            limits.extend(int(m) for m in list(self.main_window.markers))
+        lead_sec = min(2.0, self._playback_latency_sec * 1.25)
+        elapsed = min(1.0, now - self._playback_last_read_t)
+        self._playback_last_read_t = now
+        self._playback_stride += 0.05 * (elapsed * rate - self._playback_stride)
+        stride = max(1.0, self._playback_stride)
+        self._playback_ideal_frame += stride
+        target = self.playback_catchup_frame(
+            current,
+            clock_frame,
+            int(math.ceil(lead_sec * rate)),
+            catching_up=now < self._playback_catchup_until,
+            stride=stride,
+            ideal_frame=self._playback_ideal_frame,
+            limits=limits,
+        )
+        if abs(self._playback_ideal_frame - target) > 1.0:
+            self._playback_ideal_frame = float(target)
+        if target <= current:
+            return
+        self._playback_catchup_until = now + 1.0
+        while self.processing and self.current_frame_number < target:
+            wanted = min(16, target - self.current_frame_number)
+            done = self._discard_input_frames(wanted)
+            self.current_frame_number += done
+            if done < wanted:
+                return  # The next read reports the end of the file or the error.
+
+    def _discard_input_frames(self, count: int) -> int:
+        proc = self.ffmpeg_input_sp
+        if not proc:
+            return misc_helpers.skip_frames(self.media_capture, count)
+        done = 0
+        if self.ffmpeg_input_prefetched_frame is not None:
+            self.ffmpeg_input_prefetched_frame = None
+            done = 1
+        frame_size = self.ffmpeg_input_width * self.ffmpeg_input_height * 3
+        while done < count:
+            try:
+                raw = proc.stdout.read(frame_size)
+            except Exception:
+                break
+            if not raw or len(raw) != frame_size:
+                break
+            done += 1
+        return done
 
     def _expected_frame_from_wall_clock(self) -> int:
         """Frame index the wall clock says we should have reached (playback preview only)."""
@@ -4305,6 +4548,14 @@ class VideoProcessor(QObject):
                         return
 
                     best = max(candidates)
+                    if self._playback_clock_wait_first_frame:
+                        best = min(candidates)
+                        self._playback_clock_t0 = time.perf_counter()
+                        self._playback_clock_anchor_frame = best
+                        self._playback_clock_wait_first_frame = False
+                    self._playback_shown_gap = max(
+                        1, min(12, best - self._frame_fed_before(best))
+                    )
                     if best > low:
                         for k in list(self.frames_to_display.keys()):
                             if low <= k < best:
@@ -4315,7 +4566,7 @@ class VideoProcessor(QObject):
                         self.next_frame_to_display = best
                         if self._preview_any_decouple_display_active():
                             self._smooth_decouple_substep = 0
-                        if best - low >= 10:
+                        if best - low >= 10 and best not in self._playback_gap_prev:
                             print(
                                 f"[INFO] Display: Wall-clock catch-up, skipping to frame {best} "
                                 f"(target≤{target}, had been at {low})"
@@ -4376,7 +4627,9 @@ class VideoProcessor(QObject):
                 k_int = self._get_preview_frame_gen_intermediate_count()
                 if self.file_type == "video":
                     pfn = self._preview_frame_gen_prev_fn
-                    if pfn is not None and frame_number_to_display != pfn + 1:
+                    if pfn is not None and pfn != self._frame_fed_before(
+                        frame_number_to_display
+                    ):
                         self._preview_frame_gen_prev = None
                 prev_arr = self._preview_frame_gen_prev
                 if (
@@ -5881,6 +6134,7 @@ class VideoProcessor(QObject):
         self._playback_use_wall_clock = False
         self._playback_clock_t0 = 0.0
         self._playback_clock_anchor_frame = 0
+        self._playback_clock_wait_first_frame = False
         self._wall_clock_use_audio_file_rate = False
         self._audio_sync_wall_t0 = 0.0
         self._audio_sync_anchor_fn = 0

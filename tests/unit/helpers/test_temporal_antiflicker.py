@@ -108,8 +108,11 @@ def _vp(enabled: bool, frames=None):
         frame_face_boxes={},
         frames_to_display=dict(frames or {}),
         _face_antiflicker=OrderedAntiFlicker(),
+        _playback_gap_prev={},
+        _playback_gap_next={},
     )
     for name in (
+        "_frame_fed_before",
         "_face_antiflicker_strength",
         "_face_antiflicker_can_prefetch",
         "_prefetch_face_antiflicker",
@@ -192,3 +195,21 @@ def test_a_jump_back_drops_work_queued_ahead():
     assert np.array_equal(out, frames[1])  # restart, not a blend with frame 7
     assert vp._face_antiflicker._futures == {}
     assert vp._face_antiflicker.next_frame == 2
+
+
+def test_frames_skipped_by_the_preview_do_not_restart_the_smoothing():
+    frames = {n: _scene(n) for n in (1, 4, 6)}
+    vp, hook = _vp(True, {4: frames[4].copy(), 6: frames[6].copy()})
+    vp._playback_gap_prev = {4: 1, 6: 4}
+    vp._playback_gap_next = {1: 4, 4: 6}
+    vp.frame_face_boxes = {n: [(0.2, 0.2, 0.8, 0.8)] for n in frames}
+
+    hook(vp, frames[1].copy(), 1)
+
+    assert set(vp._face_antiflicker._futures) == {4, 6}
+    out = hook(vp, vp.frames_to_display[4], 4)
+    alone = OrderedAntiFlicker()
+    alone.result(1, frames[1].copy(), [(0.2, 0.2, 0.8, 0.8)], 100)
+    expected = alone.result(4, frames[4].copy(), [(0.2, 0.2, 0.8, 0.8)], 100, 1)
+    np.testing.assert_array_equal(out, expected)
+    assert not np.array_equal(out, frames[4])

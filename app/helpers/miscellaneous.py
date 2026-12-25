@@ -1343,6 +1343,17 @@ def capture_get_prop(capture_obj: cv2.VideoCapture, prop_id: int) -> float:
         return capture_obj.get(prop_id)
 
 
+def skip_frames(capture_obj: Any, count: int) -> int:
+    """Advance ``count`` frames without converting them; returns how many were passed."""
+    with _get_capture_lock(capture_obj):
+        if is_gpu_backed_capture(capture_obj):
+            return capture_obj.skip(count)
+        done = 0
+        while done < count and capture_obj.grab():
+            done += 1
+        return done
+
+
 def read_frame(
     capture_obj: cv2.VideoCapture,
     media_rotation: int = 0,
