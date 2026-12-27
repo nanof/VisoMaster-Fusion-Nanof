@@ -60,6 +60,7 @@ import app.helpers.miscellaneous as misc_helpers
 from app.helpers import recording_recovery
 from app.helpers.recording_writer import RecordingWriter, wait_while_working
 from app.helpers.cuda_timeline import nvtx_range
+from app.helpers.gpu_frame import GpuFrame
 from app.helpers.hair_mask_smoother import HairMaskSmoother
 from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
 from app.helpers.sequential_rotate_stabilizer import SequentialRotateStabilizer
@@ -1934,14 +1935,14 @@ class VideoProcessor(QObject):
 
     def maybe_note_scene_cut_for_arcface(
         self,
-        frame_rgb_uint8: numpy.ndarray,
+        frame_rgb_uint8: numpy.ndarray | GpuFrame,
         frame_num: int,
         control: dict,
     ) -> None:
         """If luminance histogram jumps vs previous frame, force one fresh ArcFace pass."""
         if not bool(control.get("PerformanceSceneCutArcFaceRefreshEnableToggle", True)):
             return
-        if frame_rgb_uint8 is None or frame_rgb_uint8.size < 16:
+        if frame_rgb_uint8 is None or math.prod(frame_rgb_uint8.shape) < 16:
             return
         try:
             thr = float(
@@ -1953,9 +1954,11 @@ class VideoProcessor(QObject):
         try:
             # A coarse luminance histogram does not need every pixel: area-average
             # one pixel in 16 (this runs for every frame, on the CPU).
-            _src = frame_rgb_uint8
-            if min(_src.shape[0], _src.shape[1]) >= 256:
-                _src = _src[::4, ::4]
+            _step = 4 if min(frame_rgb_uint8.shape[:2]) >= 256 else 1
+            if isinstance(frame_rgb_uint8, GpuFrame):
+                _src = frame_rgb_uint8.every(_step)
+            else:
+                _src = frame_rgb_uint8[::_step, ::_step]
             small = cv2.resize(_src, (32, 32), interpolation=cv2.INTER_AREA)
             gray = (
                 0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2]
@@ -1976,12 +1979,15 @@ class VideoProcessor(QObject):
 
     @staticmethod
     def _track_guided_roi_crop(
-        frame_rgb: numpy.ndarray,
+        frame_rgb: numpy.ndarray | GpuFrame,
         previous_faces: list[dict],
         pad_pct: float,
-    ) -> tuple[numpy.ndarray | None, tuple[int, int]]:
-        """Crop RGB image around union of previous bboxes; returns (crop, (x0,y0)) or (None,(0,0))."""
-        if not previous_faces or frame_rgb.ndim != 3 or frame_rgb.shape[2] < 3:
+    ) -> tuple[numpy.ndarray | torch.Tensor | None, tuple[int, int]]:
+        """Crop RGB image around union of previous bboxes; returns (crop, (x0,y0)) or (None,(0,0)).
+
+        The crop is an HWC array, or a CHW tensor if the frame is in VRAM.
+        """
+        if not previous_faces or len(frame_rgb.shape) != 3 or frame_rgb.shape[2] < 3:
             return None, (0, 0)
         H, W = int(frame_rgb.shape[0]), int(frame_rgb.shape[1])
         if H < 8 or W < 8:
@@ -2021,6 +2027,8 @@ class VideoProcessor(QObject):
         y1c = int(min(H, math.ceil(cy + half_y)))
         if x1c - x0 < 32 or y1c - y0 < 32:
             return None, (0, 0)
+        if isinstance(frame_rgb, GpuFrame):
+            return frame_rgb.tensor()[:, y0:y1c, x0:x1c].contiguous(), (x0, y0)
         crop = numpy.ascontiguousarray(frame_rgb[y0:y1c, x0:x1c])
         return crop, (x0, y0)
 
@@ -2313,9 +2321,24 @@ class VideoProcessor(QObject):
                     return True
         return False
 
+    def _keep_input_on_gpu(self) -> bool:
+        """True if the feeder should leave decoded frames in VRAM for the workers.
+
+        Only when detection uploads them anyway: otherwise the queues would fill VRAM
+        with frames that nothing on the GPU needs.
+        """
+        return (
+            self.main_window.models_processor.device == "cuda"
+            and not _env_flag("VISIOMASTER_DISABLE_GPU_INPUT")
+            and not self.feeder_control.get("VR180ModeEnableToggle", False)
+            and self._sequential_detection_required(
+                cast(dict, self.feeder_control), cast(dict, self.feeder_parameters)
+            )
+        )
+
     def _run_sequential_detection(
         self,
-        frame_rgb: numpy.ndarray,
+        frame_rgb: numpy.ndarray | GpuFrame,
         local_control_for_worker: dict,
         local_params_for_worker: dict | None = None,
         frame_tensor: torch.Tensor | None = None,
@@ -2438,6 +2461,8 @@ class VideoProcessor(QObject):
                 else _mp_dev.device
             )
 
+            if frame_tensor is None and isinstance(frame_rgb, GpuFrame):
+                frame_tensor = frame_rgb.tensor()
             owns_frame_tensor = frame_tensor is None
             if frame_tensor is None:
                 full_frame_tensor = misc_helpers.rgb_hwc_uint8_numpy_to_torch_chw(
@@ -2488,12 +2513,15 @@ class VideoProcessor(QObject):
                     )
                 except (TypeError, ValueError):
                     pad_pct = 55.0
-                crop_np, (roi_x, roi_y) = self._track_guided_roi_crop(
+                crop, (roi_x, roi_y) = self._track_guided_roi_crop(
                     frame_rgb, previous_faces_arg, pad_pct
                 )
-                if crop_np is not None and crop_np.size > 0:
+                if isinstance(crop, torch.Tensor):
+                    det_tensor = crop.to(device)
+                    prev_for_detect = None
+                elif crop is not None and crop.size > 0:
                     det_tensor = misc_helpers.rgb_hwc_uint8_numpy_to_torch_chw(
-                        crop_np, device
+                        crop, device
                     )
                     prev_for_detect = None
 
@@ -3544,6 +3572,7 @@ class VideoProcessor(QObject):
                         preview_target_height=target_height,
                         seek_to_frame_first=seek_before_read,
                         upscaler=self._input_upscaler(),
+                        keep_on_gpu=not _bench_same and self._keep_input_on_gpu(),
                     )
                 _t_feed_after_read = time.perf_counter()
                 if not ret:
@@ -3696,7 +3725,10 @@ class VideoProcessor(QObject):
                     self._overlay_playback_live_control_keys(local_control_for_worker)
 
                 _t_feed_before_rgb = time.perf_counter()
-                frame_rgb = misc_helpers.bgr_uint8_to_rgb_contiguous(frame_bgr)
+                if isinstance(frame_bgr, GpuFrame):
+                    frame_rgb = frame_bgr  # Already RGB.
+                else:
+                    frame_rgb = misc_helpers.bgr_uint8_to_rgb_contiguous(frame_bgr)
                 _t_feed_after_rgb = time.perf_counter()
 
                 perf_pre = None

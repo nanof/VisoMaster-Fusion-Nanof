@@ -32,6 +32,7 @@ import torch
 from PIL import Image
 from skimage import transform as trans
 
+from app.helpers.gpu_frame import GpuFrame
 from app.helpers.screen_capture import ScreenCaptureSource
 
 # --- Global Scope ---
@@ -1363,7 +1364,8 @@ def read_frame(
     seek_msec_keypoint: bool = False,
     seek_keypoint_fps: float = 0.0,
     upscaler: Optional[Callable[[np.ndarray, int, int], np.ndarray]] = None,
-) -> Tuple[bool, Optional[np.ndarray]]:
+    keep_on_gpu: bool = False,
+) -> Tuple[bool, Any]:
     """
     Reads a single frame from the video capture object in a thread-safe manner,
     applies rotation, and dynamically scales the image if necessary.
@@ -1378,6 +1380,9 @@ def read_frame(
 
     ``upscaler(frame_bgr, width, height)`` replaces the default interpolation when
     the source is smaller than ``preview_target_height``.
+
+    Returns a BGR array, or a ``GpuFrame`` when ``keep_on_gpu`` is set and the frame
+    was decoded on the GPU and needs nothing else on the CPU.
 
     Set ``VISIOMASTER_PERF_READ_FRAME_DETAIL=1`` for a per-call line:
     ``cap_read_ms`` (OpenCV decode/read), ``rotate_ms``, ``resize_ms``.
@@ -1417,7 +1422,13 @@ def read_frame(
                 if upscaler is not None and gpu_frame_done and preview_target_height:
                     from app.processors.video_utils.nv_video_codec import resize_gpu_chw
 
-                    tensor_chw = resize_gpu_chw(tensor_chw, int(preview_target_height))
+                    # Through GpuFrame, or the decoder could write the next frame in
+                    # this memory before the resize has read it.
+                    tensor_chw = resize_gpu_chw(
+                        GpuFrame(tensor_chw).tensor(), int(preview_target_height)
+                    )
+                if keep_on_gpu and gpu_frame_done:
+                    return True, GpuFrame(tensor_chw)
                 frame = (
                     tensor_chw[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
                 )

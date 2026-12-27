@@ -48,6 +48,7 @@ from app.processors.face_attributes import (
     skip_swap_for_gender_appearance_filter,
 )
 from app.helpers.cuda_timeline import nvtx_range
+from app.helpers.gpu_frame import GpuFrame
 from app.helpers.vr_geometry import VRGeometry, rays_to_frame_pixels
 from app.helpers.swap_all_match import (
     checked_input_face_buttons,
@@ -353,7 +354,7 @@ class FrameWorker(threading.Thread):
         self.worker_id = worker_id
 
         # Single-frame data
-        self.frame = frame  # Will be None in pool mode until a task is dequeued
+        self.frame: Any = frame  # Will be None in pool mode until a task is dequeued
         self.frame_number = (
             frame_number  # Will be -1 in pool mode until a task is dequeued
         )
@@ -547,6 +548,12 @@ class FrameWorker(threading.Thread):
         op = v2.GaussianBlur(ks, sigma=sig_arg)
         d[key] = op
         return op
+
+    @staticmethod
+    def _original_frame_bgr(frame_rgb: np.ndarray | GpuFrame) -> np.ndarray:
+        if isinstance(frame_rgb, GpuFrame):
+            return frame_rgb.bgr()
+        return rgb_uint8_to_bgr_contiguous(frame_rgb)
 
     def _hwc_rgb_uint8_from_chw_tensor(self, chw_uint8: torch.Tensor) -> np.ndarray:
         """CHW uint8 tensor → contiguous HWC uint8 numpy (RGB). Pinned path on CUDA."""
@@ -799,7 +806,10 @@ class FrameWorker(threading.Thread):
 
                 if needs_processing:
                     # Ensure input frame is C-contiguous for PyTorch/OpenCV compatibility
-                    if not self.frame.flags["C_CONTIGUOUS"]:
+                    if (
+                        not isinstance(self.frame, GpuFrame)
+                        and not self.frame.flags["C_CONTIGUOUS"]
+                    ):
                         self.frame = np.ascontiguousarray(self.frame)
 
                     _t0 = time.perf_counter() if _perf_log else 0.0
@@ -830,7 +840,7 @@ class FrameWorker(threading.Thread):
                     _t_pt = (
                         time.perf_counter() if (_perf_log or _profile_collect) else 0.0
                     )
-                    self.frame = rgb_uint8_to_bgr_contiguous(self.frame)
+                    self.frame = self._original_frame_bgr(self.frame)
                     if _perf_log:
                         _ms_pt = (time.perf_counter() - _t_pt) * 1000.0
                         print(
@@ -895,10 +905,10 @@ class FrameWorker(threading.Thread):
             if (
                 not self.stop_event.is_set()
                 and not self.is_single_frame
-                and isinstance(_fallback_frame_rgb, np.ndarray)
+                and isinstance(_fallback_frame_rgb, (np.ndarray, GpuFrame))
             ):
                 try:
-                    fallback_bgr = rgb_uint8_to_bgr_contiguous(_fallback_frame_rgb)
+                    fallback_bgr = self._original_frame_bgr(_fallback_frame_rgb)
                     if self.video_processor.file_type in ("webcam", "screen"):
                         self.video_processor.webcam_frame_processed_signal.emit(
                             fallback_bgr
@@ -1473,10 +1483,10 @@ class FrameWorker(threading.Thread):
             assert self.frame is not None
             self._pipeline_profile_merged = None
             self._feeder_chw_tensor = None
-            return self.frame[..., ::-1]  # Return original BGR frame
+            return self._original_frame_bgr(self.frame)
 
-        img_numpy_rgb_uint8 = self.frame
-        assert img_numpy_rgb_uint8 is not None, "frame must be set before processing"
+        frame_rgb = self.frame
+        assert frame_rgb is not None, "frame must be set before processing"
 
         self._swap_core_stage_accum.clear()
         self._dynamic_side_mask_cache.clear()
@@ -1495,7 +1505,7 @@ class FrameWorker(threading.Thread):
             and self.frame_number > 0
         ):
             self.video_processor.maybe_note_scene_cut_for_arcface(
-                img_numpy_rgb_uint8,
+                frame_rgb,
                 self.frame_number,
                 control,
             )
@@ -1540,7 +1550,10 @@ class FrameWorker(threading.Thread):
             .lower()
             not in ("1", "true", "yes", "on")
         )
-        if _reuse:
+        if isinstance(frame_rgb, GpuFrame):
+            # A copy: swaps are painted on it, and the original is still needed.
+            processed_tensor_rgb_uint8 = frame_rgb.copy_tensor(_dev)
+        elif _reuse:
             processed_tensor_rgb_uint8 = _handoff
             if not processed_tensor_rgb_uint8.is_contiguous():
                 processed_tensor_rgb_uint8 = processed_tensor_rgb_uint8.contiguous()
@@ -1553,7 +1566,7 @@ class FrameWorker(threading.Thread):
                     self.worker_stream.wait_stream(_fcs)
         else:
             processed_tensor_rgb_uint8 = rgb_hwc_uint8_numpy_to_torch_chw(
-                img_numpy_rgb_uint8, _dev
+                frame_rgb, _dev
             )
         if perf_stages is not None:
             perf_stages.mark("prep_scaling_h2d")
@@ -1561,7 +1574,10 @@ class FrameWorker(threading.Thread):
         # --- ROUTING LOGIC ---
         if _vr_on:
             processed_tensor_rgb_uint8 = self._process_frame_vr180(
-                processed_tensor_rgb_uint8, img_numpy_rgb_uint8, control, stop_event
+                processed_tensor_rgb_uint8,
+                frame_rgb.rgb() if isinstance(frame_rgb, GpuFrame) else frame_rgb,
+                control,
+                stop_event,
             )
             if perf_stages is not None:
                 perf_stages.mark("vr180")
@@ -1576,11 +1592,10 @@ class FrameWorker(threading.Thread):
         if control["FrameEnhancerEnableToggle"] and not compare_mode_active:
             # Check 5: Before final heavy operation
             if stop_event.is_set():
-                assert img_numpy_rgb_uint8 is not None
                 self._pipeline_profile_merged = None
                 if self.worker_stream is not None:
                     cuda_sync.blocking_stream_sync(self.worker_stream)
-                return img_numpy_rgb_uint8[..., ::-1]
+                return self._original_frame_bgr(frame_rgb)
 
             processed_tensor_rgb_uint8 = self._enhance_frame_maybe_offloaded(
                 processed_tensor_rgb_uint8, control=control
@@ -1611,7 +1626,8 @@ class FrameWorker(threading.Thread):
         else:
             self._pipeline_profile_merged = None
 
-        final_bgr = final_img_np_rgb_uint8[..., ::-1]
+        # A new array: the RGB one is this worker's buffer for the next frame too.
+        final_bgr = rgb_uint8_to_bgr_contiguous(final_img_np_rgb_uint8)
         if os.environ.get("VISOFUSION_MUSETALK_DEBUG", "").strip().lower() in (
             "1",
             "true",
@@ -7937,8 +7953,7 @@ class FrameWorker(threading.Thread):
                 img_chw_np = np.asarray(vr_crop_chw, dtype=np.uint8)
         elif face_bbox is not None and self.frame is not None:
             # Standard mode — crop self.frame (HWC) at 2× scale around the face bbox
-            frame_hwc = self.frame  # HWC uint8 RGB numpy
-            fh, fw = frame_hwc.shape[:2]
+            fh, fw = self.frame.shape[:2]
             x1 = float(face_bbox[0])
             y1 = float(face_bbox[1])
             x2 = float(face_bbox[2])
@@ -7951,13 +7966,17 @@ class FrameWorker(threading.Thread):
             crop_y1 = max(0, int(cy - half_h))
             crop_x2 = min(fw, int(cx + half_w))
             crop_y2 = min(fh, int(cy + half_h))
-            crop_hwc = frame_hwc[crop_y1:crop_y2, crop_x1:crop_x2]
+            if isinstance(self.frame, GpuFrame):
+                crop_hwc = self.frame.region(crop_y1, crop_y2, crop_x1, crop_x2)
+            else:
+                crop_hwc = self.frame[crop_y1:crop_y2, crop_x1:crop_x2]
             if crop_hwc.size == 0:
                 return None
             img_chw_np = np.transpose(crop_hwc, (2, 0, 1))
         else:
             # Fallback — full frame
-            img_chw_np = np.transpose(self.frame, (2, 0, 1))
+            full = self.frame.rgb() if isinstance(self.frame, GpuFrame) else self.frame
+            img_chw_np = np.transpose(full, (2, 0, 1))
 
         raw_score = detector.score(img_chw_np)
 
