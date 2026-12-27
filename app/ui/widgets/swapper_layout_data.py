@@ -1226,6 +1226,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Keep the parse inside the mouth (value over 1 will slowly overlap the swapped mouth).",
         },
         "BackgroundParserSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Background",
             "min_value": "-50",
@@ -1369,6 +1370,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Adjust the size of the Mask. Mast the hair.",
         },
         "BackgroundBlurParserSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Background Blur",
             "min_value": "0",

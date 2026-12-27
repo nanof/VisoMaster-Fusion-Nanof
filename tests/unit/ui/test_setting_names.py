@@ -127,7 +127,8 @@ _WRONG_STORE_PENDING = {
     ("FaceEditorEnableToggle", "ui/widgets/actions/control_actions.py"),
     ("FaceRestorerTypeSelection", "ui/widgets/actions/control_actions.py"),
 }
-_UNUSED_PENDING = {
+# Hidden because no code uses them. Show each one again when it does something.
+_HIDDEN_UNUSED = {
     "AutoMouthExcludeUpperTeethToggle",
     "AutoMouthLowerLipParserSlider",
     "AutoMouthMouthParserSlider",
@@ -249,15 +250,19 @@ def test_settings_are_read_from_where_they_are_stored():
     assert found == _WRONG_STORE_PENDING
 
 
-def test_every_visible_setting_is_used():
+def _strings_used_by_the_app() -> set[str]:
     # The editor profiles list names only to save them.
-    strings = set().union(
+    return set().union(
         *(
             scan(source)[0]
             for file, source in _app_sources().items()
             if not file.endswith("face_editor_profile_actions.py")
         )
     )
+
+
+def test_every_visible_setting_is_used():
+    strings = _strings_used_by_the_app()
     unused = {
         name
         for name, widget in WIDGETS.items()
@@ -268,7 +273,12 @@ def test_every_visible_setting_is_used():
         # Built at run time: f"DenoiserModeSelection{pass_suffix}".
         and not (name.startswith("Denoiser") and name.endswith(_DENOISER_PASSES))
     }
-    assert unused == _UNUSED_PENDING
+    assert unused == set()
+
+
+def test_settings_hidden_for_doing_nothing_still_do_nothing():
+    assert {n for n in _HIDDEN_UNUSED if not WIDGETS[n].get("hidden")} == set()
+    assert _HIDDEN_UNUSED & _strings_used_by_the_app() == set()
 
 
 def test_parents_of_settings_exist():

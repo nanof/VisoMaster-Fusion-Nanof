@@ -767,6 +767,7 @@ COMMON_LAYOUT_DATA: Any = {
             "help": "Percentage of expression to add. Swapped Face already has some expression due to swap, adding complet expression is not recommended and slider should be lower than 1.0",
         },
         "FaceExpressionCameraGazeToggle": {
+            "hidden": True,  # nothing uses it yet
             "level": 4,
             "label": "Camera Gaze Lock",
             "default": False,
@@ -777,6 +778,7 @@ COMMON_LAYOUT_DATA: Any = {
             "help": "Forces the eyes to look directly at the camera. Overrides original and driving gaze.",
         },
         "FaceExpressionCameraGazeStrengthDecimalSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 5,
             "label": "Gaze Strength",
             "min_value": "0.00",
@@ -791,6 +793,7 @@ COMMON_LAYOUT_DATA: Any = {
             "help": "Controls the strength of the camera gaze lock.",
         },
         "FaceExpressionCameraGazeVerticalOffsetDecimalSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 5,
             "label": "Gaze Vertical Fine-Tune",
             "min_value": "-1.00",
@@ -1041,6 +1044,7 @@ COMMON_LAYOUT_DATA: Any = {
             "help": "Multiplier value for Retargeting Lips.",
         },
         "FaceExpressionNormalizeLipsBothEnableToggle": {
+            "hidden": True,  # nothing uses it yet
             "level": 4,
             "label": "Normalize Lips",
             "default": False,
@@ -1051,6 +1055,7 @@ COMMON_LAYOUT_DATA: Any = {
             "help": "Normalize the lips during the facial restoration process.",
         },
         "FaceExpressionNormalizeLipsThresholdBothDecimalSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 5,
             "label": "Lips Threshold",
             "min_value": "0.00",
@@ -1177,6 +1182,7 @@ COMMON_LAYOUT_DATA: Any = {
             ),
         },
         "AutoMouthRestoreModeSelection": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Trigger Mode",
             "options": ["Expression Restorer", "Face Parser Only"],
@@ -1270,6 +1276,7 @@ COMMON_LAYOUT_DATA: Any = {
             ),
         },
         "AutoMouthExcludeUpperTeethToggle": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Exclude Upper Teeth Area",
             "default": False,
@@ -1282,6 +1289,7 @@ COMMON_LAYOUT_DATA: Any = {
             ),
         },
         "AutoMouthShowDebugOutlineToggle": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Show Mouth Region Outline",
             "default": False,
@@ -1293,6 +1301,7 @@ COMMON_LAYOUT_DATA: Any = {
             ),
         },
         "AutoMouthMouthParserSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Mouth Parser",
             "min_value": "0",
@@ -1308,6 +1317,7 @@ COMMON_LAYOUT_DATA: Any = {
             ),
         },
         "AutoMouthUpperLipParserSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Upper Lip Parser",
             "min_value": "0",
@@ -1323,6 +1333,7 @@ COMMON_LAYOUT_DATA: Any = {
             ),
         },
         "AutoMouthLowerLipParserSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 2,
             "label": "Lower Lip Parser",
             "min_value": "0",

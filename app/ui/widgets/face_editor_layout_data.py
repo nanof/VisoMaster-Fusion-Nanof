@@ -39,6 +39,7 @@ FACE_EDITOR_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Changes the vy ratio for crop scale. Increase the value to capture the face more distantly. -0.1 factor for cropping driving video.",
         },
         "FaceEditorBlurAmountSlider": {
+            "hidden": True,  # nothing uses it yet
             "level": 1,
             "label": "Blur Amount",
             "min_value": "0",
