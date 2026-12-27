@@ -22,8 +22,8 @@ Input: 512×512  →  Output: 1024×1024 (super-resolution face restoration)
 | **4** | **torch.compile default + FP16 + CUDA graph** | **7.19 ms** | **3.40×** | **2.45×** |
 | 4b | torch.compile reduce-overhead | — *(may crash MLIR segfault on Windows/sm_89)* | — | — |
 
-> **Application uses Tier 3** (FP16 + CUDA graph). Pass `torch_compile=True` to `build_cuda_graph_runner` to activate Tier 4 (3.40× vs ORT CUDA EP, 2.45× vs TRT EP).
-> `reduce-overhead` skipped by default; set `GFPGAN1024_TORCH_COMPILE=1` to attempt.
+> **Application uses Tier 4** (`torch.compile` default + CUDA graph) and falls back to Tier 3 if the compilation fails. Set `GFPGAN1024_TORCH_COMPILE=0` to stay on Tier 3.
+> The benchmark skips `reduce-overhead` by default; set `GFPGAN1024_TORCH_COMPILE=1` to attempt it.
 
 Numerical accuracy: comparable to GFPGANv1.4 (FP16 ~1.6% mean relative error vs ORT).
 

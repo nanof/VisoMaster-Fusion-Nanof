@@ -474,10 +474,11 @@ class FaceRestorers:
                     )
 
                     with self.models_processor.cuda_graph_capture_lock:
-                        compile_1024 = os.environ.get(
+                        # GFPGAN1024_TORCH_COMPILE=0 avoids its long first compilation.
+                        skip_1024 = os.environ.get(
                             "GFPGAN1024_TORCH_COMPILE", ""
-                        ).strip().lower() in ("1", "true", "yes", "on")
-                        use_compile = (not is_1024) or compile_1024
+                        ).strip().lower() in ("0", "false", "no", "off")
+                        use_compile = not (is_1024 and skip_1024)
                         r = build_cuda_graph_runner(
                             model,
                             inp_shape=(1, 3, 512, 512),

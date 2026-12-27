@@ -167,3 +167,32 @@ def test_onnx_restorers_and_failed_kernels_use_the_session(monkeypatch):
     assert not restorers.is_restorer_ready("CodeFormer")
     restorers.models_processor.models["CodeFormer"] = object()
     assert restorers.is_restorer_ready("CodeFormer")
+
+
+@pytest.mark.parametrize(
+    ("setting", "is_1024", "compiled"),
+    [(None, True, True), ("0", True, False), ("0", False, True)],
+)
+def test_gfpgan_is_compiled_unless_1024_opts_out(
+    monkeypatch, setting, is_1024, compiled
+):
+    from custom_kernels.gfpgan_v1_4 import gfpgan_torch
+
+    if setting is None:
+        monkeypatch.delenv("GFPGAN1024_TORCH_COMPILE", raising=False)
+    else:
+        monkeypatch.setenv("GFPGAN1024_TORCH_COMPILE", setting)
+    restorers, _ = _face_restorers(monkeypatch)
+    signal = SimpleNamespace(emit=lambda *_: None)
+    restorers.models_processor.show_build_dialog = signal
+    restorers.models_processor.hide_build_dialog = signal
+    restorers.models_processor.cuda_graph_capture_lock = threading.Lock()
+    restorers._gfpgan_torch = restorers._gfpgan1024_torch = object()
+    asked = []
+    monkeypatch.setattr(
+        gfpgan_torch,
+        "build_cuda_graph_runner",
+        lambda model, inp_shape, torch_compile: asked.append(torch_compile) or model,
+    )
+    assert restorers._get_gfpgan_runner(is_1024=is_1024) is not None
+    assert asked == [compiled]
