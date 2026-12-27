@@ -58,6 +58,7 @@ from app.ui.widgets import widget_components
 from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers import recording_recovery
+from app.helpers.recording_writer import RecordingWriter
 from app.helpers.cuda_timeline import nvtx_range
 from app.helpers.hair_mask_smoother import HairMaskSmoother
 from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
@@ -492,6 +493,8 @@ class VideoProcessor(QObject):
         self.recording_sp: subprocess.Popen | None = (
             None  # FFmpeg process for both recording styles
         )
+        # Owns the stdin of recording_sp until _finish_recording_writer().
+        self._recording_writer: RecordingWriter | None = None
         self.ffplay_sound_sp: subprocess.Popen | None = (
             None  # ffplay process for live audio
         )
@@ -4432,6 +4435,12 @@ class VideoProcessor(QObject):
         # cadence clock — otherwise we "lose" display slots and cap FPS below nominal.
         _retry_ms = max(2, min(12, int(self.target_delay_sec * 250)))
 
+        # The encoder is behind: leave the frame in the buffer, which holds back the
+        # feeder, instead of waiting for FFmpeg on the GUI thread.
+        if self._recording_writer is not None and self._recording_writer.full:
+            self._arm_display_metronome_retry_ms(_retry_ms)
+            return
+
         # Decoupled smooth: between buffer frames, repaint only (metronome / S).
         if (
             self._preview_any_decouple_display_active()
@@ -4701,29 +4710,16 @@ class VideoProcessor(QObject):
 
         # Write to FFmpeg (skip preview-only blend ticks)
         if (self.is_processing_segments or self.recording) and not preview_skip_ffmpeg:
-            if (
-                self.recording_sp
-                and self.recording_sp.stdin
-                and not self.recording_sp.stdin.closed
-            ):
-                try:
-                    _rec_ctrl = self.main_window.control
-                    _enc_frame = VideoProcessor.resize_numpy_bgr_for_recording_stdin(
-                        _rec_ctrl, frame
-                    )
-                    self.recording_sp.stdin.write(_enc_frame.tobytes())
-                    # update counters for duration calculation
-                    self.frames_written += 1
-                    self.last_displayed_frame = frame_number_to_display
-                except OSError as e:
-                    log_prefix = (
-                        f"segment {self.current_segment_index + 1}"
-                        if self.is_processing_segments
-                        else "recording"
-                    )
-                    print(
-                        f"[WARN] Error writing frame {frame_number_to_display} to FFmpeg stdin during {log_prefix}: {e}"
-                    )
+            if self._recording_writer is not None:
+                # Snapshot: a marker may change the controls before it is written.
+                self._recording_writer.submit(
+                    frame_number_to_display,
+                    partial(
+                        VideoProcessor.resize_numpy_bgr_for_recording_stdin,
+                        dict(self.main_window.control),
+                        frame,
+                    ),
+                )
             else:
                 log_prefix = (
                     f"segment {self.current_segment_index + 1}"
@@ -5913,6 +5909,9 @@ class VideoProcessor(QObject):
 
         if self.recording_sp:
             print("[INFO] Closing and waiting for active FFmpeg subprocess...")
+            self._finish_recording_writer(
+                discard=not self.keep_unfinished_recording, stall_timeout=5.0
+            )
             if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
                 try:
                     self.recording_sp.stdin.close()
@@ -7471,6 +7470,10 @@ class VideoProcessor(QObject):
             # reset write counters each time we start a new FFmpeg session
             self.frames_written = 0
             self.last_displayed_frame = None
+            self._recording_writer = RecordingWriter(
+                self.recording_sp,
+                f"segment {segment_num}" if is_segment else "recording",
+            )
             return True
         except FileNotFoundError:
             print(
@@ -9457,6 +9460,17 @@ class VideoProcessor(QObject):
                     f"[WARN] Failed to auto-save last_workspace.json after recording: {e}"
                 )
 
+    def _finish_recording_writer(
+        self, *, discard: bool = False, stall_timeout: float = 60.0
+    ) -> None:
+        """Hand the stdin of FFmpeg back, so that it can be closed."""
+        writer, self._recording_writer = self._recording_writer, None
+        if writer is None:
+            return
+        writer.finish(discard=discard, stall_timeout=stall_timeout)
+        self.frames_written = writer.frames_written
+        self.last_displayed_frame = writer.last_frame_number
+
     def _start_recording_journal(self) -> None:
         self._recording_journal = None
         try:
@@ -9567,6 +9581,7 @@ class VideoProcessor(QObject):
 
             # 6. Finalize FFmpeg (close stdin, wait for file to be written)
             if self.recording_sp:
+                self._finish_recording_writer()
                 if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
                     try:
                         print("[INFO] Closing FFmpeg stdin...")
@@ -10283,6 +10298,7 @@ class VideoProcessor(QObject):
 
         # 3. Finalize FFmpeg for this segment
         if self.recording_sp:
+            self._finish_recording_writer()
             if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
                 try:
                     print(f"[INFO] Closing FFmpeg stdin for segment {segment_num}...")
@@ -10342,6 +10358,7 @@ class VideoProcessor(QObject):
             print(
                 f"[INFO] Finalizing: Stopping active FFmpeg process for segment {segment_num}..."
             )
+            self._finish_recording_writer()
             if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
                 try:
                     self.recording_sp.stdin.close()

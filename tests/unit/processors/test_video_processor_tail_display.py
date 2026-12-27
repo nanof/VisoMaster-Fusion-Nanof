@@ -1,5 +1,7 @@
 """Recording tail drain writes the expected frame before any later ready frame."""
 
+from types import SimpleNamespace
+
 from app.processors.video_processor import VideoProcessor
 
 
@@ -66,3 +68,24 @@ def test_tail_flushes_when_the_stall_watchdog_fires():
 
 def test_tail_with_nothing_ready_stays_on_the_expected_frame():
     assert _choose(draining_tail=True, ready_frames={}, unfinished_tasks=0) == 10
+
+
+def test_a_frame_stays_in_the_buffer_while_the_encoder_is_behind():
+    frames = {10: "frame"}
+    retries: list[int] = []
+    vp = SimpleNamespace(
+        main_window=SimpleNamespace(control={"VideoPlaybackLoopToggle": False}),
+        file_type="video",
+        is_processing_segments=False,
+        recording=True,
+        processing=True,
+        next_frame_to_display=10,
+        max_frame_number=100,
+        _playback_benchmark_same_frame_active=False,
+        target_delay_sec=0.005,
+        frames_to_display=frames,
+        _recording_writer=SimpleNamespace(full=True),
+        _arm_display_metronome_retry_ms=retries.append,
+    )
+    VideoProcessor.display_next_frame(vp)
+    assert (frames, vp.next_frame_to_display, len(retries)) == ({10: "frame"}, 10, 1)
