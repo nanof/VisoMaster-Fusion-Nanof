@@ -53,3 +53,30 @@ def test_last_frame_is_always_painted(clock):
         recording=False, is_processing_segments=True, current_segment_end_frame=25
     )
     assert _painted(segment, clock, range(20, 26)) == [20, 25]
+
+
+@pytest.mark.parametrize("method", ["Linear (GPU)", "Neural (ONNX)"])
+@pytest.mark.parametrize(
+    "state, interpolated",
+    [
+        (dict(recording=False), True),
+        (dict(recording=True), False),
+        (dict(recording=False, is_processing_segments=True), False),
+    ],
+)
+def test_interpolation_is_paused_only_while_recording(method, state, interpolated):
+    control = {
+        "PreviewFrameGenEnableToggle": True,
+        "FrameInterpolationMethodSelection": method,
+    }
+    vp = _vp(file_type="video", main_window=SimpleNamespace(control=control), **state)
+    for name in (
+        "_preview_frame_gen_wanted",
+        "_preview_smooth_decouple_linear_active",
+        "_preview_neural_decouple_display_active",
+        "_preview_frame_interpolation_is_neural",
+        "_preview_any_decouple_display_active",
+    ):
+        setattr(vp, name, getattr(VideoProcessor, name).__get__(vp))
+    assert vp._preview_frame_gen_wanted() is interpolated
+    assert vp._preview_any_decouple_display_active() is interpolated

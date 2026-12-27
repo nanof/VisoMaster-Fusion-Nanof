@@ -29,6 +29,8 @@ def _preview_vp(**control) -> SimpleNamespace:
             }
         ),
         file_type="video",
+        recording=False,
+        is_processing_segments=False,
         fps=30.0,
         target_delay_sec=1 / 30,
         _smooth_decouple_substep=0,
@@ -45,6 +47,7 @@ def _preview_vp(**control) -> SimpleNamespace:
         "_nvidia_decouple_frame",
         "_on_neural_rife_async_done",
         "_audio_start_delay_ms",
+        "_preview_frame_gen_wanted",
         "_preview_neural_decouple_display_active",
         "_preview_frame_interpolation_is_neural",
         "_preview_frame_interpolation_is_nvidia",

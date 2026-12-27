@@ -993,7 +993,7 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Preview and virtual cam only: smoother motion between processed frames. Linear: "
             "decoupled OpenGL crossfade. Neural: decoupled RIFE off the GUI thread. Use “Preview steps per frame” "
             "for smoothness; metronome subdivides so playback speed stays correct. Recording writes only full "
-            "processed frames. If preview drifts vs Live Sound, try disabling sync.",
+            "processed frames, and interpolation is paused meanwhile. If preview drifts vs Live Sound, try disabling sync.",
             "exec_function": control_actions.handle_preview_frame_interpolation_toggle,
             "exec_function_args": ["PreviewFrameGenEnableToggle"],
         },

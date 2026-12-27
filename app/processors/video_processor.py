@@ -774,11 +774,21 @@ class VideoProcessor(QObject):
         self._neural_rife_gen_counter += 2
         self._neural_rife_applicable_gen = self._neural_rife_gen_counter
 
+    def _preview_frame_gen_wanted(self) -> bool:
+        """Frame interpolation is on, and this is not a recording.
+
+        It never reaches the recorded file, and painting the extra frames holds the
+        GUI thread and the GIL, which slows the recording down.
+        """
+        return bool(
+            self.main_window.control.get("PreviewFrameGenEnableToggle", False)
+        ) and not (self.recording or self.is_processing_segments)
+
     def _preview_smooth_decouple_linear_active(self) -> bool:
         """True when linear preview interpolation uses the decoupled presenter (always on; no separate toggle)."""
         if self.file_type != "video":
             return False
-        if not self.main_window.control.get("PreviewFrameGenEnableToggle", False):
+        if not self._preview_frame_gen_wanted():
             return False
         m = str(
             self.main_window.control.get(
@@ -790,7 +800,7 @@ class VideoProcessor(QObject):
     def _preview_neural_decouple_display_active(self) -> bool:
         if self.file_type != "video":
             return False
-        if not self.main_window.control.get("PreviewFrameGenEnableToggle", False):
+        if not self._preview_frame_gen_wanted():
             return False
         return self._preview_frame_interpolation_is_neural()
 
@@ -1149,7 +1159,7 @@ class VideoProcessor(QObject):
 
     def _preview_frame_interpolation_is_neural(self) -> bool:
         """True when a neural model makes the frames: RIFE ONNX or NVIDIA (preview only)."""
-        if not self.main_window.control.get("PreviewFrameGenEnableToggle", False):
+        if not self._preview_frame_gen_wanted():
             return False
         m = str(
             self.main_window.control.get(
@@ -1612,7 +1622,7 @@ class VideoProcessor(QObject):
         self._ensure_precise_metronome_timer()
         now_sec = time.perf_counter()
         step_sec = self.target_delay_sec
-        if self.main_window.control.get("PreviewFrameGenEnableToggle", False):
+        if self._preview_frame_gen_wanted():
             if self._preview_any_decouple_display_active():
                 # S substeps per processed frame (same clock as linear K+1, but buffer advances once per S ticks).
                 # A step lasts longer when source frames are skipped to keep up.
@@ -4472,7 +4482,7 @@ class VideoProcessor(QObject):
         frame = None
         frame_number_to_display = 0  # Used for UI update
         profile_for_overlay = None
-        preview_fg = self.main_window.control.get("PreviewFrameGenEnableToggle", False)
+        preview_fg = self._preview_frame_gen_wanted()
         if preview_fg and self._preview_any_decouple_display_active():
             preview_fg = False
         preview_from_pending = False
