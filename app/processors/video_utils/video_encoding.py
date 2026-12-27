@@ -356,7 +356,7 @@ class FFmpegEncoder:
                 ]
             )
 
-        target_matrix = "bt2020nc" if control.get("HDREncodeToggle") else "bt709"
+        target_matrix = "bt2020" if control.get("HDREncodeToggle") else "bt709"
         scale_params = f"in_range=pc:out_range=tv:out_color_matrix={target_matrix}"
 
         if control.get("FrameEnhancerDownToggle"):

@@ -146,3 +146,48 @@ def test_skipped_frame_after_the_audio_end_keeps_the_audio(tmp_path):
         pytest.approx(45 / FPS, abs=0.05),
         pytest.approx(14 / FPS, abs=0.05),
     ]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("resize", [False, True])
+def test_hdr_recording_keeps_the_colours_and_is_marked_as_hdr(tmp_path, resize):
+    vp = _segment_processor(tmp_path)
+    vp.main_window.control.update(
+        HDREncodeToggle=True,
+        FFPresetsHDRSelection="ultrafast",
+        FrameEnhancerDownToggle=resize,
+    )
+    _make_media(tmp_path / "input.mp4", 90, 3.0)
+    colours = [(30, 40, 200), (40, 190, 50), (210, 60, 30), (128, 128, 128)]
+    frame = np.zeros((128, 128, 3), np.uint8)
+    for i, bgr in enumerate(colours):
+        frame[:, i * 32 : (i + 1) * 32] = bgr
+    vp.current_frame = frame
+    out = tmp_path / "segment.mp4"
+
+    assert VideoProcessor.create_ffmpeg_subprocess(vp, str(out))
+    vp.recording_sp.communicate(frame.tobytes() * 60)
+
+    assert vp.recording_sp.returncode == 0
+    info = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries"]
+        + ["stream=pix_fmt,color_space,color_transfer,color_primaries"]
+        + ["-of", "default=nk=1:nw=1", str(out)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert info == ["yuv420p10le", "bt2020nc", "smpte2084", "bt2020"]
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(out), "-frames:v", "1"]
+        + ["-vf", "scale=in_color_matrix=bt2020:in_range=tv:out_range=pc"]
+        + ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    height, width = _probe(out, "v", "height"), _probe(out, "v", "width")
+    decoded = np.frombuffer(raw, np.uint8).reshape(int(height), int(width), 3)
+    step = decoded.shape[1] // 4
+    for i, bgr in enumerate(colours):
+        shown = decoded[decoded.shape[0] // 2, i * step + step // 2]
+        assert np.abs(shown.astype(int) - bgr).max() <= 6
