@@ -2,30 +2,13 @@
 
 from __future__ import annotations
 
-import sys
-from unittest.mock import MagicMock
+from tests.module_stubs import QT_MODULES, stubbed_modules
 
-
-def _stub_module(name: str) -> MagicMock:
-    mod = MagicMock()
-    mod.__name__ = name
-    mod.__spec__ = None
-    return mod
-
-
-for _mod_name in [
-    "PySide6",
-    "PySide6.QtWidgets",
-    "PySide6.QtCore",
-    "PySide6.QtGui",
-    "app.ui.widgets.actions.control_actions",
-]:
-    if _mod_name not in sys.modules:
-        sys.modules[_mod_name] = _stub_module(_mod_name)
-
-import app.ui.widgets.actions  # noqa: E402,F401
-
-from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA  # noqa: E402
+with stubbed_modules(
+    [*QT_MODULES, "app.ui.widgets.actions.control_actions"],
+    fresh=["app.ui.widgets.swapper_layout_data"],
+):
+    from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
 
 SWAPPER = SWAPPER_LAYOUT_DATA["Swapper"]
 STRENGTH = SWAPPER_LAYOUT_DATA["Swap strength and likeness"]

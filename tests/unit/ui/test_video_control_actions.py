@@ -1760,6 +1760,13 @@ def test_reshuffle_random_target_match_resets_when_random_mode_on(
         "app.ui.widgets.actions.preview_notification_actions",
         fake_preview,
     )
+    # Another test file may have imported the real one, which the package keeps.
+    monkeypatch.setattr(
+        importlib.import_module("app.ui.widgets.actions"),
+        "preview_notification_actions",
+        fake_preview,
+        raising=False,
+    )
 
     # The real helper module, imported at the top of this file.
     swap_all_match = __import__("sys").modules["app.helpers.swap_all_match"]

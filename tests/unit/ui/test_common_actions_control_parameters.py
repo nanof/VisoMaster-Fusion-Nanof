@@ -2,24 +2,14 @@
 
 from __future__ import annotations
 
-import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-
-def _stub(name: str) -> MagicMock:
-    m = MagicMock()
-    m.__name__ = name
-    m.__spec__ = None
-    return m
-
+from tests.module_stubs import QT_MODULES, stubbed_modules
 
 _STUBS = [
-    "PySide6",
-    "PySide6.QtWidgets",
-    "PySide6.QtCore",
-    "PySide6.QtGui",
+    *QT_MODULES,
     "pyqttoast",
     "qdarkstyle",
     "qdarktheme",
@@ -32,14 +22,12 @@ _STUBS = [
     "app.ui.widgets.actions.filter_actions",
     "app.ui.widgets.ui_workers",
 ]
-for _s in _STUBS:
-    if _s not in sys.modules:
-        sys.modules[_s] = _stub(_s)
-
-sys.modules.pop("app.ui.widgets.actions.common_actions", None)
-sys.modules.pop("app.ui.widgets.settings_layout_data", None)
-
-from app.ui.widgets.actions import common_actions  # noqa: E402
+_FRESH = [
+    "app.ui.widgets.actions.common_actions",
+    "app.ui.widgets.settings_layout_data",
+]
+with stubbed_modules(_STUBS, _FRESH):
+    from app.ui.widgets.actions import common_actions
 
 
 class _FakeToggle:

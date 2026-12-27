@@ -14,36 +14,22 @@ No Qt display is needed — we mock at the object level.
 
 from __future__ import annotations
 
-import sys
 import os
 from unittest.mock import MagicMock
+
+from tests.module_stubs import QT_MODULES, stubbed_modules
 
 
 # ---------------------------------------------------------------------------
 # Stub PySide6 and all Qt-dependent imports so common_actions can be imported
 # ---------------------------------------------------------------------------
 
-
-def _stub(name: str) -> MagicMock:
-    m = MagicMock()
-    m.__name__ = name
-    m.__spec__ = None
-    return m
-
-
 _STUBS = [
-    "PySide6",
-    "PySide6.QtWidgets",
-    "PySide6.QtCore",
-    "PySide6.QtGui",
-    # Not installed in test venv — must be set before common_actions is imported
+    *QT_MODULES,
     "pyqttoast",
     "qdarkstyle",
     "qdarktheme",
     "app.ui.widgets.widget_components",
-    # control_actions must be stubbed BEFORE settings_layout_data is loaded
-    # (settings_layout_data.py does `from app.ui.widgets.actions import control_actions`
-    # at module level, and control_actions imports qdarkstyle / qdarktheme).
     "app.ui.widgets.actions.control_actions",
     "app.ui.widgets.actions.card_actions",
     "app.ui.widgets.actions.list_view_actions",
@@ -52,18 +38,13 @@ _STUBS = [
     "app.ui.widgets.actions.filter_actions",
     "app.ui.widgets.ui_workers",
 ]
-for _s in _STUBS:
-    if _s not in sys.modules:
-        sys.modules[_s] = _stub(_s)
-
-# Force-clear any stale common_actions entry that a sibling test file may have
-# injected as a MagicMock stub, so we import the real module here.
-sys.modules.pop("app.ui.widgets.actions.common_actions", None)
-# Also clear settings_layout_data so it re-imports cleanly with our control_actions stub.
-sys.modules.pop("app.ui.widgets.settings_layout_data", None)
-
-from app.ui.widgets.actions.common_actions import show_hide_related_widgets  # noqa: E402
-from app.helpers.miscellaneous import DFMModelManager  # noqa: E402
+_FRESH = [
+    "app.ui.widgets.actions.common_actions",
+    "app.ui.widgets.settings_layout_data",
+]
+with stubbed_modules(_STUBS, _FRESH):
+    from app.ui.widgets.actions.common_actions import show_hide_related_widgets
+    from app.helpers.miscellaneous import DFMModelManager
 
 
 # =============================================================================

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from importlib.machinery import ModuleSpec
+
 import numpy as np
 import pytest
 
@@ -139,6 +141,8 @@ def test_load_keeps_whisper_on_cpu(monkeypatch):
     )
 
     fake_tf = types.ModuleType("transformers")
+    # load() looks for the package with find_spec, which needs a spec.
+    fake_tf.__spec__ = ModuleSpec("transformers", loader=None)
     fake_tf.WhisperModel = _Whisper
     monkeypatch.setitem(sys.modules, "transformers", fake_tf)
 
