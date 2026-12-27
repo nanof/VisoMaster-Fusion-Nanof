@@ -453,6 +453,10 @@ class VideoProcessor(QObject):
         self.fps = 0.0  # Target FPS for playback or recording
         self.media_path: str | None = None
         self.media_rotation: int = 0
+        self.webcam_index: int = 0  # camera being processed, reopened after a stop
+        # Swapper auto-res: last size per ByteTrack id. Shared by the workers, which
+        # take turns with the frames and would otherwise settle on different sizes.
+        self.swapper_autores_dim_by_track: dict[int, int] = {}
         self.current_frame_number = 0  # The *next* frame to be read/processed
         self.max_frame_number = 0
         # AV1 (av01): lighter, imprecise scrub while dragging the seek slider.
@@ -2291,7 +2295,7 @@ class VideoProcessor(QObject):
             "FaceEditorEnableToggle", False
         ) or local_control_for_worker.get("FaceExpressionEnableBothToggle", False):
             return True
-        if local_control_for_worker.get("ModeEnableToggle", False):
+        if local_control_for_worker.get("VR180ModeEnableToggle", False):
             return True
         if local_params_for_worker:
             for face_params in local_params_for_worker.values():
@@ -4928,6 +4932,7 @@ class VideoProcessor(QObject):
 
     def _spawn_worker_pool(self) -> None:
         """Create persistent workers sharing the single frame queue."""
+        self.swapper_autores_dim_by_track.clear()
         for i in range(self.num_threads):
             worker = FrameWorker(
                 frame_queue=self.frame_queue,
@@ -5836,9 +5841,7 @@ class VideoProcessor(QObject):
                 getattr(self, "recording_source_fps", 0.0) or 0.0
             ),
             "fps": float(self.fps or 0.0),
-            "webcam_index": int(
-                self.main_window.control.get("WebcamDeviceSelection", 0)
-            ),
+            "webcam_index": self.webcam_index,
             "screen_control": copy.deepcopy(self.main_window.control),
         }
 
@@ -10849,6 +10852,13 @@ class VideoProcessor(QObject):
 
     # --- Webcam Methods ---
 
+    def _selected_webcam_index(self) -> int:
+        """Camera of the selected media card; 0 when no webcam card is selected."""
+        button = getattr(self.main_window, "selected_video_button", None)
+        if not getattr(button, "is_webcam", False):
+            return 0
+        return max(0, int(button.webcam_index))
+
     def process_webcam(self):
         """Starts the webcam stream using the unified metronome and User Settings."""
         self._wait_if_async_stop_pending()
@@ -10859,11 +10869,12 @@ class VideoProcessor(QObject):
             print("[WARN] Process_webcam: Only applicable for webcam input.")
             return
 
+        # The camera is the card picked in the media list, not a setting.
+        webcam_index = self._selected_webcam_index()
+        self.webcam_index = webcam_index
+
         # 1. Retrieve User Settings from the UI Control Dictionary
         try:
-            # Device Index
-            webcam_index = int(self.main_window.control.get("WebcamDeviceSelection", 0))
-
             # Resolution (String like "1920x1080")
             res_str = self.main_window.control.get("WebcamMaxResSelection", "1280x720")
             target_width, target_height = map(int, res_str.split("x"))
@@ -10881,7 +10892,6 @@ class VideoProcessor(QObject):
             print(
                 f"[ERROR] Error parsing webcam settings: {e}. Falling back to defaults."
             )
-            webcam_index = 0
             target_width, target_height = 1280, 720
             backend_id = cv2.CAP_ANY
             target_fps = 30

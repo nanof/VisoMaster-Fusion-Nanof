@@ -1324,6 +1324,19 @@ class ModelsProcessor(QtCore.QObject):
         except Exception:
             return False
 
+    def _selected_swapper_models(self) -> set[str]:
+        """Model names of the swappers chosen in the interface or for any face."""
+        window = self.main_window
+        names: set[str] = set()
+        for params in (window.current_widget_parameters, *window.parameters.values()):
+            names.add(str(params.get("SwapModelSelection", "")))
+            if params.get("SecondarySwapperEnableToggle", False):
+                names.add(str(params.get("SecondarySwapModelSelection", "")))
+        if "SimSwap512-CrossFace" in names:
+            names |= {"SimSwap512", "CrossFaceSimSwap"}
+        # Shown as "HyperSwap-v1" and "GhostFace-v1", loaded as "HyperSwapv1"...
+        return {re.sub(r"-(v\d)$", r"\1", name) for name in names if name}
+
     def evict_idle_onnx_models(self) -> None:
         """Process grace-period retires, then idle TTL eviction (ModelEvictIdleMinutesSlider)."""
         self.process_pending_model_unloads()
@@ -1341,13 +1354,13 @@ class ModelsProcessor(QtCore.QObject):
             return
         max_age = float(mins) * 60.0
         now = time.monotonic()
-        protect = str(self.main_window.control.get("SwapModelSelection", ""))
+        protect = self._selected_swapper_models()
         to_drop: list[str] = []
         with self.model_lock:
             for name, inst in list(self.models.items()):
                 if inst is None:
                     continue
-                if protect and (name == protect or name.startswith(f"{protect}__cuda")):
+                if name.split("__cuda")[0] in protect:
                     continue
                 if name in self._model_pending_unload_mono:
                     continue  # grace path owns this name

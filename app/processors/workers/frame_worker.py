@@ -411,8 +411,6 @@ class FrameWorker(threading.Thread):
 
         # Accumulated swap_core stage ms for pipeline profile (sum over faces / frame).
         self._swap_core_stage_accum: dict[str, float] = {}
-        # Phase 5: swapper auto-res hysteresis last dim per ByteTrack id (-1 = unset).
-        self._swapper_autores_dim_by_track: dict[int, int] = {}
         # Phase 6: reuse dynamic side mask when geometry + params match (per frame).
         self._dynamic_side_mask_cache: dict[tuple[Any, ...], torch.Tensor] = {}
 
@@ -791,7 +789,7 @@ class FrameWorker(threading.Thread):
                     or local_control_state.get("edit_enabled", True)
                     or local_control_state.get("FrameEnhancerEnableToggle", False)
                     or local_control_state.get(
-                        "ModeEnableToggle", False
+                        "VR180ModeEnableToggle", False
                     )  # Always processes in this mode
                     or is_view_face_compare
                     or is_view_face_mask
@@ -6272,29 +6270,31 @@ class FrameWorker(threading.Thread):
                 else:
                     raw_dim = 1
                 dim = raw_dim
-                if parameters.get(
-                    "PerformanceSwapperAutoresHysteresisEnableToggle", False
+                control = self.local_control_state_from_feeder
+                tid = int(swapper_autores_track_id)
+                # A paused preview has no previous frame to stay consistent with.
+                if (
+                    control.get(
+                        "PerformanceSwapperAutoresHysteresisEnableToggle", False
+                    )
+                    and tid >= 0
+                    and not self.is_single_frame
                 ):
-                    tid = int(swapper_autores_track_id)
+                    dim_by_track = self.video_processor.swapper_autores_dim_by_track
                     ema = float(
-                        parameters.get(
+                        control.get(
                             "PerformanceSwapperAutoresMotionEmaDecimalSlider", 0.35
                         )
                     )
                     ema = max(0.05, min(0.95, ema))
                     # Lower EMA → smoother motion proxy → wider deadband; higher EMA → tighter.
                     _hy = 0.05 + (0.95 - ema) * (0.20 - 0.05) / 0.90
-                    prev_d = self._swapper_autores_dim_by_track.get(tid)
+                    prev_d = dim_by_track.get(tid)
                     if prev_d is not None and raw_dim < prev_d:
                         thr = {4: 1.0, 3: 1.75, 2: 2.0}.get(prev_d, 0.0)
                         if sc <= thr + _hy:
                             dim = prev_d
-                    if tid >= 0:
-                        self._swapper_autores_dim_by_track[tid] = dim
-                elif int(swapper_autores_track_id) >= 0:
-                    self._swapper_autores_dim_by_track[
-                        int(swapper_autores_track_id)
-                    ] = raw_dim
+                    dim_by_track[tid] = dim
                 if dim == 4:
                     input_face_affined = original_face_512
                 elif dim == 3:
