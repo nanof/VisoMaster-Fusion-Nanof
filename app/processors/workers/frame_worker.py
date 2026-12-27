@@ -372,6 +372,9 @@ class FrameWorker(threading.Thread):
             str, ParametersTypes
         ] = {}  # Will be populated from main_window.parameters or task
 
+        # This frame's place in the hair smoothing sequence (pool workers only).
+        self._hair_frame: Any = None
+
         self.last_processed_frame_number = -1
         self._recast_last_frame_number = -1
         self.last_detected_faces: list = []
@@ -677,6 +680,9 @@ class FrameWorker(threading.Thread):
                     self.parameters = local_params_from_feeder
                     self.local_control_state_from_feeder = local_control_from_feeder
 
+                    self._hair_frame = self.video_processor.hair_mask_smoother.begin(
+                        self.frame_number
+                    )
                     self.process_and_emit_task()
 
                 except queue.Empty:
@@ -691,6 +697,9 @@ class FrameWorker(threading.Thread):
 
                 finally:
                     # This block executes *no matter what* (success, exception, or break)
+                    if self._hair_frame is not None:
+                        self.video_processor.hair_mask_smoother.finish(self._hair_frame)
+                        self._hair_frame = None
                     if task is not None and task_queue is not None:
                         try:
                             task_queue.task_done()
@@ -9098,6 +9107,21 @@ class FrameWorker(threading.Thread):
         if _pre_swap_shaped:
             # Landmarks projected from the unshaped frame no longer match the crop.
             kps_all_crop = None
+        _hair_face = None
+        if (
+            self._hair_frame is not None
+            and not is_perspective_crop
+            and parameters.get("HairMattingTemporalSmoothToggle", False)
+        ):
+            # Parsed here instead of at the blend: the next frame waits for it.
+            _hair_face = self.models_processor.face_mattings.publish_hair_mask(
+                self.video_processor.hair_mask_smoother,
+                self._hair_frame,
+                original_face_512,
+                parameters,
+                kps_5,
+                swapper_autores_track_id,
+            )
         original_faces = (
             original_face_512,
             original_face_384,
@@ -10864,7 +10888,12 @@ class FrameWorker(threading.Thread):
             if parameters.get("HairMattingEnableToggle", False):
                 try:
                     swap_mask = self.models_processor.face_mattings.apply_hair_matting(
-                        swap_mask, original_face_512, parameters
+                        swap_mask,
+                        original_face_512,
+                        parameters,
+                        self.video_processor.hair_mask_smoother,
+                        _hair_face,
+                        self.stop_event.is_set,
                     )
                 except Exception as e:
                     print(f"[WARN] Hair matting skipped: {e}")

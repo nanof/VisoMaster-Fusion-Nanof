@@ -58,6 +58,7 @@ from app.ui.widgets import widget_components
 from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.cuda_timeline import nvtx_range
+from app.helpers.hair_mask_smoother import HairMaskSmoother
 from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
 from app.helpers.sequential_rotate_stabilizer import SequentialRotateStabilizer
 from app.helpers.temporal_antiflicker import OrderedAntiFlicker
@@ -668,6 +669,7 @@ class VideoProcessor(QObject):
         # Swapped-face boxes per frame (written by workers) for the anti-flicker pass.
         self.frame_face_boxes: Dict[int, Any] = {}
         self._face_antiflicker = OrderedAntiFlicker()
+        self.hair_mask_smoother = HairMaskSmoother()
 
         # EMA across consecutive *display-ordered* frames when frame enhancer + temporal
         # smooth are on (mitigates per-frame SR flicker; safe with multi-worker decode).
@@ -1207,6 +1209,7 @@ class VideoProcessor(QObject):
         self.frames_pipeline_profile.clear()
         self.frame_face_boxes.clear()
         self._face_antiflicker.invalidate()
+        self.hair_mask_smoother.reset()
         self._reset_enhancer_temporal_smooth_state()
         self._reset_preview_frame_generation_state()
 
@@ -3131,6 +3134,8 @@ class VideoProcessor(QObject):
         no longer drain ``frame_queue``, so the join times out and leaves a zombie thread
         that would block the next playback session.
         """
+        # Before the put: a worker may take the task at once.
+        self.hair_mask_smoother.submit(task[0])
         while True:
             try:
                 self.frame_queue.put(task, timeout=0.1)

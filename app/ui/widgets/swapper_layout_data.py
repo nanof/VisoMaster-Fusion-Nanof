@@ -1003,6 +1003,16 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function_args": ["HairMattingSourceSelection"],
             "help": "FaceParser + MODNet: MODNet trims the hair found by FaceParser, which softens its outline but can lose real hair in dark scenes or animation. FaceParser only: keeps all the hair FaceParser finds, without loading MODNet; steadier in those scenes and slightly faster.",
         },
+        "HairMattingTemporalSmoothToggle": {
+            "level": 2,
+            "label": "Smooth Over Time",
+            "default": False,
+            "parentToggle": "HairMattingEnableToggle",
+            "requiredToggleValue": True,
+            "parentSelection": "HairMattingSourceSelection",
+            "requiredSelectionValue": "FaceParser only",
+            "help": "Steadies the outline of the protected hair in video by blending it with the previous frames, following the motion. Works during playback and recording, not on a paused frame or in VR.",
+        },
         "HairMattingModeSelection": {
             "level": 2,
             "label": "Mode",

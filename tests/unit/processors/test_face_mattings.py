@@ -3,11 +3,13 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
 # common_actions first, as the app does: control_actions alone hits an import cycle.
 import app.ui.widgets.actions.common_actions  # noqa: F401
+from app.helpers.hair_mask_smoother import HairMaskSmoother
 from app.processors.face_mattings import HAIR_MATTING_FACEPARSER_ONLY, FaceMattings
 from app.processors.models_processor import ModelsProcessor
 from app.ui.widgets.actions import control_actions
@@ -226,3 +228,55 @@ def test_clear_reload_tracking():
     assert not fm.active_models
     fm.run_modnet(torch.zeros(3, 512, 512))
     assert fm.active_models == {"MODNet"}
+
+
+SMOOTH_PARAMETERS = {
+    "HairMattingEnableToggle": True,
+    "HairMattingSourceSelection": HAIR_MATTING_FACEPARSER_ONLY,
+    "HairMattingTemporalSmoothToggle": True,
+}
+
+
+def _published(fm, smoother, number, labels, parameters):
+    fm.run_hair_labels = lambda _: labels
+    smoother.submit(number)
+    return fm.publish_hair_mask(
+        smoother,
+        smoother.begin(number),
+        torch.zeros(3, 512, 512, dtype=torch.uint8),
+        parameters,
+        np.array([[200, 200], [300, 200], [250, 250], [210, 320], [290, 320]]),
+    )
+
+
+def test_hair_smoothing_only_changes_frames_with_history():
+    fm, smoother = setup(), HairMaskSmoother()
+    crop, swap_mask = torch.zeros(3, 512, 512), torch.ones(1, 512, 512)
+    hair = torch.full((512, 512), 17)
+    first = _published(fm, smoother, 0, hair, SMOOTH_PARAMETERS)
+    out = fm.apply_hair_matting(swap_mask, crop, SMOOTH_PARAMETERS, smoother, first)
+    assert torch.equal(out, fm.apply_hair_matting(swap_mask, crop, SMOOTH_PARAMETERS))
+    # FaceParser loses the hair for a frame: part of the protection stays.
+    second = _published(fm, smoother, 1, hair * 0, SMOOTH_PARAMETERS)
+    fm.run_hair_labels = MagicMock()
+    out = fm.apply_hair_matting(swap_mask, crop, SMOOTH_PARAMETERS, smoother, second)
+    assert out.shape == swap_mask.shape
+    assert out.mean() == pytest.approx(0.35, abs=0.01)
+    fm.run_hair_labels.assert_not_called()  # parsed once per face
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"HairMattingTemporalSmoothToggle": False},
+        {"HairMattingEnableToggle": False},
+        {"HairMattingSourceSelection": "FaceParser + MODNet"},
+        {"HairMattingStrengthSlider": 0},
+        {"HairMattingStrengthSlider": "bad"},
+    ],
+)
+def test_hair_smoothing_needs_its_option_and_faceparser_only(change):
+    fm = setup()
+    labels = torch.full((512, 512), 17)
+    parameters = {**SMOOTH_PARAMETERS, **change}
+    assert _published(fm, HairMaskSmoother(), 0, labels, parameters) is None

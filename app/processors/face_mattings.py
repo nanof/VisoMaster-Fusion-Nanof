@@ -1,11 +1,18 @@
 """Semantic target-hair protection using FaceParser labels and optional MODNet alpha."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torchvision.transforms import v2
+
+from app.helpers.hair_mask_smoother import (
+    SMOOTH_SIZE,
+    HairFace,
+    HairFrame,
+    HairMaskSmoother,
+)
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -201,12 +208,120 @@ class FaceMattings:
             mask.unsqueeze(0), kernel_size=[k, k], sigma=[sigma, sigma]
         ).squeeze(0)
 
+    def _parsed_hair_protection(
+        self,
+        matte: torch.Tensor,
+        target_face_crop: torch.Tensor,
+        parameters: dict,
+        threshold: float,
+    ) -> torch.Tensor | None:
+        """Feathered hair region (1, H, W) in [0, 1], at the matte's size."""
+        labels = self.run_hair_labels(target_face_crop)
+        if labels.ndim != 2 or not torch.isfinite(labels).all():
+            return None
+        hair = self.compute_hair_region(
+            matte,
+            labels.to(matte.device),
+            threshold=threshold,
+            face_dilation_px=int(parameters.get("HairMattingFaceDilationSlider", 12)),
+        )
+        # Blur the protection field, never the allowed coverage. Earlier
+        # occluder and border exclusions remain upper bounds in both modes.
+        return self._soft_blur(hair, self._feather(parameters)).clamp(0, 1)
+
+    @staticmethod
+    def _feather(parameters: dict) -> int:
+        return max(0, min(50, int(parameters.get("HairMattingFeatherSlider", 6))))
+
+    @staticmethod
+    def _wants_hair_smoothing(parameters: dict) -> bool:
+        return bool(
+            parameters.get("HairMattingEnableToggle", False)
+            and parameters.get("HairMattingTemporalSmoothToggle", False)
+            and parameters.get("HairMattingSourceSelection")
+            == HAIR_MATTING_FACEPARSER_ONLY
+            and float(parameters.get("HairMattingStrengthSlider", 100)) > 0
+        )
+
+    @torch.no_grad()
+    def publish_hair_mask(
+        self,
+        smoother: HairMaskSmoother,
+        frame: HairFrame,
+        target_face_crop: torch.Tensor,
+        parameters: dict,
+        kps_5: np.ndarray,
+        track_id: int = -1,
+    ) -> HairFace | None:
+        """Parse the hair of a face early, so the next frame can build on it.
+
+        The result goes to :meth:`apply_hair_matting`. None means the face has to
+        be handled without smoothing.
+        """
+        try:
+            if not self._wants_hair_smoothing(parameters):
+                return None
+            crop = target_face_crop.float()
+            matte = torch.ones((1, *crop.shape[-2:]), device=crop.device)
+            protection = self._parsed_hair_protection(
+                matte, target_face_crop, parameters, 0.0
+            )
+            if protection is None:
+                return None
+            gray = (crop * crop.new_tensor([0.299, 0.587, 0.114]).view(3, 1, 1)).sum(
+                0, keepdim=True
+            )
+            # One transfer for both. Plain arrays, so any GPU's worker can use them.
+            small = F.interpolate(
+                torch.stack((gray, protection)),
+                size=(SMOOTH_SIZE, SMOOTH_SIZE),
+                mode="area",
+            )[:, 0]
+            gray_np, mask_np = small.cpu().numpy()
+            face = smoother.publish(
+                frame,
+                kps_5,
+                track_id,
+                gray_np.round().clip(0, 255).astype(np.uint8),
+                mask_np,
+            )
+            face.protection = protection
+            return face
+        except Exception as e:  # noqa: BLE001 -- the unsmoothed pass still runs
+            print(f"[WARN] Hair mask smoothing skipped: {e}")
+            return None
+
+    def _smoothed_protection(
+        self,
+        smoother: HairMaskSmoother,
+        face: HairFace,
+        stopped: Callable[[], bool] | None,
+    ) -> torch.Tensor:
+        raw = face.protection
+        face.protection = None  # GPU memory: the history only needs the arrays
+        smoothed = smoother.smoothed(face, stopped)
+        if smoothed is None:
+            return raw
+        return (
+            F.interpolate(
+                torch.from_numpy(smoothed)[None, None].to(raw.device),
+                size=raw.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            .squeeze(0)
+            .clamp(0, 1)
+        )
+
     @torch.no_grad()
     def apply_hair_matting(
         self,
         swap_mask: torch.Tensor,
         target_face_crop: torch.Tensor,
         parameters: dict,
+        smoother: HairMaskSmoother | None = None,
+        hair_face: HairFace | None = None,
+        stopped: Callable[[], bool] | None = None,
     ) -> torch.Tensor:
         """
         Adjusts a 512-space swap mask using the hair region of the aligned
@@ -217,6 +332,9 @@ class FaceMattings:
             swap_mask: (1, 512, 512) float swap mask at its final pipeline stage.
             target_face_crop: (3, 512, 512) aligned target face (0-255).
             parameters: per-face parameters dict; all keys read with defaults.
+            smoother, hair_face: hair already parsed by :meth:`publish_hair_mask`,
+                to be smoothed with the previous frames.
+            stopped: tells whether to give up waiting for the previous frame.
 
         Returns:
             The adjusted swap mask. On any failure the input is returned
@@ -232,7 +350,17 @@ class FaceMattings:
                 or not torch.isfinite(swap_mask).all()
             ):
                 return swap_mask
+            protection = None
             if (
+                smoother is not None
+                and hair_face is not None
+                and hair_face.protection is not None
+                and hair_face.protection.shape == swap_mask.shape
+            ):
+                protection = self._smoothed_protection(smoother, hair_face, stopped).to(
+                    swap_mask.device
+                )
+            elif (
                 parameters.get("HairMattingSourceSelection")
                 == HAIR_MATTING_FACEPARSER_ONLY
             ):
@@ -255,26 +383,17 @@ class FaceMattings:
                 ).squeeze(0)
                 threshold = float(parameters.get("HairMattingThresholdSlider", 40))
                 threshold = max(0, min(1, threshold / 100))
-            labels = self.run_hair_labels(target_face_crop)
-            if labels.ndim != 2 or not torch.isfinite(labels).all():
-                return swap_mask
-            hair = self.compute_hair_region(
-                matte,
-                labels.to(swap_mask.device),
-                threshold=threshold,
-                face_dilation_px=int(
-                    parameters.get("HairMattingFaceDilationSlider", 12)
-                ),
-            )
-            feather = max(
-                0, min(50, int(parameters.get("HairMattingFeatherSlider", 6)))
-            )
-            # Blur the protection field, never the allowed coverage. Earlier
-            # occluder and border exclusions remain upper bounds in both modes.
-            protection = self._soft_blur(hair, feather).clamp(0, 1)
+            if protection is None:
+                protection = self._parsed_hair_protection(
+                    matte, target_face_crop, parameters, threshold
+                )
+                if protection is None:
+                    return swap_mask
             weight = (protection * min(strength, 1)).clamp(0, 1)
             if parameters.get("HairMattingModeSelection") == "Soften Hairline":
-                blurred = self._soft_blur(swap_mask, max(feather * 2, 3))
+                blurred = self._soft_blur(
+                    swap_mask, max(self._feather(parameters) * 2, 3)
+                )
                 return torch.minimum(
                     swap_mask, torch.lerp(swap_mask, blurred, weight)
                 ).clamp(0, 1)
