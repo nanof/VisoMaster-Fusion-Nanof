@@ -1,4 +1,4 @@
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 import json
 import os
 import sys
@@ -80,4 +80,9 @@ if __name__ == "__main__":
     window = main_ui.MainWindow()
     window.show()
     startup_splash.finish(window)
+    from app.ui.widgets.actions import recording_recovery_actions
+
+    QtCore.QTimer.singleShot(
+        0, lambda: recording_recovery_actions.offer_interrupted_recordings(window)
+    )
     app.exec()

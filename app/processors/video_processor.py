@@ -57,6 +57,7 @@ from app.ui.widgets.actions import save_load_actions
 from app.ui.widgets import widget_components
 from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 import app.helpers.miscellaneous as misc_helpers
+from app.helpers import recording_recovery
 from app.helpers.cuda_timeline import nvtx_range
 from app.helpers.hair_mask_smoother import HairMaskSmoother
 from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
@@ -598,6 +599,9 @@ class VideoProcessor(QObject):
 
         # --- Default Recording State ---
         self.temp_file: str = ""  # Temporary video file (without audio)
+        # Lets an interrupted default-style recording be saved on the next start.
+        self._recording_journal: recording_recovery.RecordingJournal | None = None
+        self.keep_unfinished_recording = False  # Set when the window is closing
         # Counters for accurate duration calculation
         self.frames_written: int = 0  # Number of frames successfully sent to FFmpeg
         self.last_displayed_frame: int | None = (
@@ -3862,6 +3866,11 @@ class VideoProcessor(QObject):
         """Track skipped-frame reasons for later audio-rebuild diagnostics."""
         self.skipped_frames.add(frame_number)
         self.total_skipped_frames += 1
+        if self.recording and self._recording_journal is not None:
+            try:
+                self._recording_journal.skip(frame_number)
+            except OSError as e:
+                print(f"[WARN] Could not note skipped frame {frame_number}: {e}")
 
         if reason == "manual_drop":
             self.manual_dropped_skip_count += 1
@@ -5358,6 +5367,7 @@ class VideoProcessor(QObject):
             print(
                 f"[INFO] Recording audio start time set to: {self.play_start_time:.3f}s (Frame: {actual_start_frame})"
             )
+            self._start_recording_journal()
         else:
             self.play_start_time = (
                 float(actual_start_frame) / float(self.recording_source_fps)
@@ -5923,16 +5933,12 @@ class VideoProcessor(QObject):
             print("[INFO] Cleaning up segment temporary directory due to abort.")
             self._cleanup_temp_dir()
         elif was_recording_default_style:
-            print("[INFO] Cleaning up default-style temporary file due to abort.")
-            if self.temp_file and os.path.exists(self.temp_file):
-                try:
-                    os.remove(self.temp_file)
-                    print(f"[INFO] Removed temporary file: {self.temp_file}")
-                except OSError as e:
-                    print(
-                        f"[WARN] Could not remove temp file {self.temp_file} during abort: {e}"
-                    )
-            self.temp_file = ""
+            if self.keep_unfinished_recording and self._recording_journal is not None:
+                print(f"[INFO] Keeping unfinished recording: {self.temp_file}")
+                self._release_temp_recording(keep=True)
+            else:
+                print("[INFO] Cleaning up default-style temporary file due to abort.")
+                self._release_temp_recording()
 
         self.segments_to_process = []
         self.current_segment_index = -1
@@ -7246,7 +7252,10 @@ class VideoProcessor(QObject):
                     _cutoff = time.time() - 86400  # 24 hours
                     for _stale in Path(base_temp_dir).glob("temp_output_*.mp4"):
                         try:
-                            if _stale.stat().st_mtime < _cutoff:
+                            if (
+                                _stale.stat().st_mtime < _cutoff
+                                and not recording_recovery.is_recoverable(_stale)
+                            ):
                                 _stale.unlink()
                                 print(f"[INFO] Removed stale temp file: {_stale.name}")
                         except OSError:
@@ -7452,7 +7461,7 @@ class VideoProcessor(QObject):
         if is_segment:
             args.extend([output_filename])
         else:
-            args.extend([self.temp_file])
+            args.extend([*recording_recovery.FRAGMENTED_MP4_ARGS, self.temp_file])
 
         # 5. Start Subprocess
         try:
@@ -9448,6 +9457,66 @@ class VideoProcessor(QObject):
                     f"[WARN] Failed to auto-save last_workspace.json after recording: {e}"
                 )
 
+    def _start_recording_journal(self) -> None:
+        self._recording_journal = None
+        try:
+            self._recording_journal = recording_recovery.RecordingJournal(
+                self.temp_file,
+                media_path=str(self.media_path),
+                output_path=self._default_recording_output_path(),
+                start_time_sec=self.play_start_time,
+                first_frame=self.next_frame_to_display,
+                fps=self.fps,
+            )
+        except Exception as e:
+            print(f"[WARN] This recording cannot be recovered if it is cut short: {e}")
+
+    def _release_temp_recording(self, keep: bool = False) -> None:
+        """Forget the temporary recording, deleting its files unless *keep*."""
+        if self.temp_file and not keep:
+            recording_recovery.remove(self.temp_file)
+        self.temp_file = ""
+        self._recording_journal = None
+
+    def _default_recording_output_path(self) -> str:
+        was_triggered_by_job = getattr(self, "triggered_by_job_manager", False)
+        job_name = (
+            getattr(self.main_window, "current_job_name", None)
+            if was_triggered_by_job
+            else None
+        )
+        use_job_name = (
+            getattr(self.main_window, "use_job_name_for_output", False)
+            if was_triggered_by_job
+            else False
+        )
+        output_file_name = (
+            getattr(self.main_window, "output_file_name", None)
+            if was_triggered_by_job
+            else None
+        )
+
+        job_name, output_file_name = self._apply_job_timestamp_to_output_name(
+            was_triggered_by_job,
+            job_name,
+            use_job_name,
+            output_file_name,
+        )
+
+        # Per-embedding recordings resolve a sub-folder at start.
+        output_folder = (
+            str(getattr(self, "active_output_folder", "") or "").strip()
+            or str(self.main_window.control.get("OutputMediaFolder", "")).strip()
+        )
+
+        return misc_helpers.get_output_file_path(
+            self.media_path,
+            output_folder,
+            job_name=job_name,
+            use_job_name_for_output=use_job_name,
+            output_file_name=output_file_name,
+        )
+
     def _finalize_default_style_recording(self):
         """Finalizes a successful default-style recording (adds audio, cleans up)."""
         print("[INFO] Finalizing default-style recording...")
@@ -9551,57 +9620,14 @@ class VideoProcessor(QObject):
                     "Recording produced no frames, so no video file was saved.",
                     style_type="warning",
                 )
-                if self.temp_file and os.path.exists(self.temp_file):
-                    try:
-                        os.remove(self.temp_file)
-                    except OSError:
-                        pass
-                self.temp_file = ""
+                self._release_temp_recording()
             elif (
                 self.temp_file
                 and os.path.exists(self.temp_file)
                 and os.path.getsize(self.temp_file) > 0
             ):
                 # 5a. Determine final output path
-                was_triggered_by_job = getattr(self, "triggered_by_job_manager", False)
-                job_name = (
-                    getattr(self.main_window, "current_job_name", None)
-                    if was_triggered_by_job
-                    else None
-                )
-                use_job_name = (
-                    getattr(self.main_window, "use_job_name_for_output", False)
-                    if was_triggered_by_job
-                    else False
-                )
-                output_file_name = (
-                    getattr(self.main_window, "output_file_name", None)
-                    if was_triggered_by_job
-                    else None
-                )
-
-                job_name, output_file_name = self._apply_job_timestamp_to_output_name(
-                    was_triggered_by_job,
-                    job_name,
-                    use_job_name,
-                    output_file_name,
-                )
-
-                # Per-embedding recordings resolve a sub-folder at start.
-                output_folder = (
-                    str(getattr(self, "active_output_folder", "") or "").strip()
-                    or str(
-                        self.main_window.control.get("OutputMediaFolder", "")
-                    ).strip()
-                )
-
-                final_file_path = misc_helpers.get_output_file_path(
-                    self.media_path,
-                    output_folder,
-                    job_name=job_name,
-                    use_job_name_for_output=use_job_name,
-                    output_file_name=output_file_name,
-                )
+                final_file_path = self._default_recording_output_path()
 
                 has_real_read_errors = (
                     self.read_error_skip_count > 0
@@ -9763,22 +9789,28 @@ class VideoProcessor(QObject):
                         else:
                             self.main_window.display_messagebox_signal.emit(
                                 "Recording Error",
-                                f"Audio merge failed and video-only fallback also failed:\n{e}",
+                                f"Audio merge failed and video-only fallback also failed:\n{e}"
+                                + (
+                                    "\n\nThe recording is kept and will be offered "
+                                    "the next time VisoMaster starts."
+                                    if self._recording_journal is not None
+                                    else ""
+                                ),
                                 self.main_window,
                             )
                 finally:
-                    if self.temp_file and os.path.exists(self.temp_file):
-                        try:
-                            os.remove(self.temp_file)
-                        except OSError:
-                            pass
-                    self.temp_file = ""
+                    self._release_temp_recording(
+                        keep=not saved_output_path
+                        and self._recording_journal is not None
+                    )
                     if temp_audio_dir and os.path.isdir(temp_audio_dir):
                         try:
                             shutil.rmtree(temp_audio_dir, ignore_errors=True)
                         except OSError:
                             pass
                     temp_audio_dir = None
+            else:
+                self._release_temp_recording()
 
             # 6. Final Timing and Logging
             self.end_time = time.perf_counter()

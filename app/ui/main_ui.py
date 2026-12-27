@@ -1338,6 +1338,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         cancel_restorer_load(self)
         list_view_actions.stop_filter_workers(self)
+        # Closing is not discarding: offer the recording on the next start.
+        self.video_processor.keep_unfinished_recording = True
         self.video_processor.stop_processing()
         # Keep the cards alive: the workspace is serialized from these dicts below.
         list_view_actions.clear_stop_loading_input_media(self, clear_list=False)

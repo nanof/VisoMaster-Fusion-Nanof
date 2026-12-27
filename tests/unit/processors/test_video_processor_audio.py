@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import queue
 from pathlib import Path
+from functools import partial
 from types import SimpleNamespace
 import numpy as np
+import pytest
 import torch
 
+from app.helpers import recording_recovery
 from app.processors.video_processor import VideoProcessor
 
 
@@ -78,8 +81,8 @@ def test_idle_stop_processing_preserves_sync_preview_worker():
     released = {"sync": False, "async": False}
 
     dummy._cancel_async_single_frame_preview = lambda: released.update({"async": True})
-    dummy._cancel_single_frame_preview_state = lambda: (
-        released.update({"async": True, "sync": True})
+    dummy._cancel_single_frame_preview_state = lambda: released.update(
+        {"async": True, "sync": True}
     )
     dummy._stop_recording_ffmpeg_input_stream = lambda: None
     dummy._wait_if_async_stop_pending = lambda: None
@@ -166,15 +169,20 @@ def test_process_current_frame_ignores_cached_video_frame_from_other_media(monke
 
 
 def test_mark_skipped_frame_tracks_reason_counts():
+    noted: list[int] = []
     dummy = SimpleNamespace(
         skipped_frames=set(),
         total_skipped_frames=0,
         manual_dropped_skip_count=0,
         read_error_skip_count=0,
+        recording=True,
+        _recording_journal=SimpleNamespace(skip=noted.append),
     )
 
     VideoProcessor._mark_skipped_frame(dummy, 10, "manual_drop")
     VideoProcessor._mark_skipped_frame(dummy, 11, "read_error")
+
+    assert noted == [10, 11]
 
     assert dummy.skipped_frames == {10, 11}
     assert dummy.total_skipped_frames == 2
@@ -309,6 +317,16 @@ def test_concatenate_audio_segments_reencodes_concat_output_to_m4a(
     assert concat_call[-1].endswith(".m4a")
 
 
+def _bind_temp_recording(dummy, journal=None):
+    dummy._recording_journal = journal
+    dummy._release_temp_recording = partial(
+        VideoProcessor._release_temp_recording, dummy
+    )
+    dummy._default_recording_output_path = partial(
+        VideoProcessor._default_recording_output_path, dummy
+    )
+
+
 def test_finalize_default_style_recording_uses_rebuilt_audio_when_frames_skipped(
     tmp_path, monkeypatch
 ):
@@ -406,6 +424,7 @@ def test_finalize_default_style_recording_uses_rebuilt_audio_when_frames_skipped
     )
 
     _patch_toast(monkeypatch)
+    _bind_temp_recording(dummy)
     VideoProcessor._finalize_default_style_recording(dummy)
 
     assert identify_calls == [29]
@@ -491,7 +510,50 @@ def _make_finalize_default_style_recording_dummy(
         return VideoProcessor._auto_save_workspace_for_output(dummy, final_file_path)
 
     dummy._auto_save_workspace_for_output = auto_save_workspace
+    _bind_temp_recording(dummy)
     return dummy
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_a_recording_that_cannot_be_written_is_kept(tmp_path, monkeypatch, written):
+    dummy = _make_finalize_default_style_recording_dummy(tmp_path)
+    video = Path(dummy.temp_file)
+    _bind_temp_recording(
+        dummy,
+        recording_recovery.RecordingJournal(
+            video,
+            media_path=dummy.media_path,
+            output_path=str(tmp_path / "final.mp4"),
+            start_time_sec=0,
+            first_frame=10,
+            fps=30,
+        ),
+    )
+    messages: list[str] = []
+    dummy._write_video_only_output = lambda *args: written
+    dummy.main_window.display_messagebox_signal = SimpleNamespace(
+        emit=lambda title, text, parent: messages.append(text)
+    )
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("subprocess.run", fail)
+    for name in (
+        "layout_actions.enable_all_parameters_and_control_widget",
+        "video_control_actions.reset_media_buttons",
+    ):
+        monkeypatch.setattr(
+            f"app.processors.video_processor.{name}", lambda *args, **kwargs: None
+        )
+    _patch_toast(monkeypatch)
+    VideoProcessor._finalize_default_style_recording(dummy)
+
+    assert dummy.temp_file == "" and dummy._recording_journal is None
+    assert video.exists() is not written
+    assert recording_recovery.is_recoverable(video) is not written
+    assert len(messages) == (0 if written else 1)
+    assert all("next time VisoMaster starts" in text for text in messages)
 
 
 def test_finalize_default_style_recording_uses_active_output_folder_for_output_and_autosave(
