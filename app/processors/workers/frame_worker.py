@@ -581,10 +581,11 @@ class FrameWorker(threading.Thread):
         if self.is_pool_worker:
             # --- Pool Worker Mode ---
             while not self.stop_event.is_set():
-                task = None  # Ensure task is defined for 'finally'
+                fetched = False
                 task_queue = self.frame_queue
                 try:
                     task = self.frame_queue.get(timeout=1.0)
+                    fetched = True
 
                     if task is None:
                         # Poison pill received: Exit the loop
@@ -700,7 +701,8 @@ class FrameWorker(threading.Thread):
                     if self._hair_frame is not None:
                         self.video_processor.hair_mask_smoother.finish(self._hair_frame)
                         self._hair_frame = None
-                    if task is not None and task_queue is not None:
+                    # Poison pills count too: a recording ends when nothing is pending.
+                    if fetched:
                         try:
                             task_queue.task_done()
                         except ValueError:
