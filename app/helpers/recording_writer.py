@@ -6,13 +6,53 @@ needs when it falls behind. Done on the GUI thread, that freezes the window.
 
 import subprocess
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 
 import numpy
+import psutil
 
 # Enough to ride out short encoder hiccups; a 4K frame takes about 25 MB.
 MAX_PENDING_FRAMES = 4
+
+# Processor time that proves that FFmpeg is still encoding.
+_WORK_SEC = 0.1
+
+
+def _cpu_seconds(process: psutil.Process) -> float:
+    """Processor time of FFmpeg, also when *process* is a launcher that started it."""
+    total = 0.0
+    for one in (process, *process.children(recursive=True)):
+        try:
+            times = one.cpu_times()
+        except psutil.Error:
+            continue
+        total += times.user + times.system
+    return total
+
+
+def wait_while_working(process: subprocess.Popen, stall_timeout: float = 60.0) -> None:
+    """Wait for FFmpeg to end after closing its stdin, for as long as it encodes.
+
+    A slow encoder still holds dozens of frames at that point, and killing it loses
+    them. Raises subprocess.TimeoutExpired if it does nothing for *stall_timeout*.
+    """
+    worked = 0.0
+    last_work = time.monotonic()
+    while True:
+        try:
+            process.wait(timeout=min(1.0, stall_timeout))
+            return
+        except subprocess.TimeoutExpired:
+            try:
+                now_worked = _cpu_seconds(psutil.Process(process.pid))
+            except psutil.Error:
+                now_worked = worked  # Probably it has just ended.
+            if now_worked - worked >= _WORK_SEC:
+                worked, last_work = now_worked, time.monotonic()
+            elif time.monotonic() - last_work >= stall_timeout:
+                raise
 
 
 class RecordingWriter:

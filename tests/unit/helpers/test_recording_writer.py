@@ -1,12 +1,18 @@
 """Recorded frames reach FFmpeg in order, whole, and without holding the caller."""
 
+import subprocess
+import sys
 import threading
 import time
 
 import numpy as np
 import pytest
 
-from app.helpers.recording_writer import MAX_PENDING_FRAMES, RecordingWriter
+from app.helpers.recording_writer import (
+    MAX_PENDING_FRAMES,
+    RecordingWriter,
+    wait_while_working,
+)
 
 
 class _Process:
@@ -140,3 +146,42 @@ def test_a_frame_that_fails_is_not_counted_and_the_rest_go_on(capsys):
     out = capsys.readouterr().out
     assert "frame 1 to FFmpeg stdin during segment 3: write failed" in out
     assert "cannot resize" in out
+
+
+def _python(code: str) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", code])
+
+
+_WORK = "import time; end = time.time() + 2.5\nwhile time.time() < end: pass"
+
+
+def test_an_encoder_that_works_for_longer_than_the_limit_is_waited_for():
+    process = _python(_WORK)
+    wait_while_working(process, stall_timeout=1.0)
+    assert process.returncode == 0
+
+
+def test_the_work_of_an_encoder_behind_a_launcher_counts():
+    process = _python(
+        f"import subprocess, sys; subprocess.run([sys.executable, '-c', {_WORK!r}])"
+    )
+    wait_while_working(process, stall_timeout=1.0)
+    assert process.returncode == 0
+
+
+def test_an_encoder_that_does_nothing_is_given_up():
+    process = _python("import time; time.sleep(60)")
+    try:
+        started = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            wait_while_working(process, stall_timeout=1.0)
+        assert time.monotonic() - started < 10
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_an_encoder_that_has_already_ended_needs_no_wait():
+    process = _python("")
+    process.wait()
+    wait_while_working(process, stall_timeout=1.0)

@@ -58,7 +58,7 @@ from app.ui.widgets import widget_components
 from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers import recording_recovery
-from app.helpers.recording_writer import RecordingWriter
+from app.helpers.recording_writer import RecordingWriter, wait_while_working
 from app.helpers.cuda_timeline import nvtx_range
 from app.helpers.hair_mask_smoother import HairMaskSmoother
 from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
@@ -9604,7 +9604,7 @@ class VideoProcessor(QObject):
                 self.recording = False
                 print("[INFO] Waiting for FFmpeg subprocess to finish writing...")
                 try:
-                    self.recording_sp.wait(timeout=10)
+                    wait_while_working(self.recording_sp)
                     print("[INFO] FFmpeg subprocess finished.")
                 except subprocess.TimeoutExpired:
                     print(
@@ -10321,7 +10321,7 @@ class VideoProcessor(QObject):
                 f"[INFO] Waiting for FFmpeg subprocess (segment {segment_num}) to finish writing..."
             )
             try:
-                self.recording_sp.wait(timeout=10)
+                wait_while_working(self.recording_sp)
                 print(f"[INFO] FFmpeg subprocess (segment {segment_num}) finished.")
             except subprocess.TimeoutExpired:
                 print(
@@ -10377,7 +10377,7 @@ class VideoProcessor(QObject):
                         f"[WARN] Error closing FFmpeg stdin during early finalization: {e}"
                     )
             try:
-                self.recording_sp.wait(timeout=10)
+                wait_while_working(self.recording_sp)
                 print(
                     f"[INFO] FFmpeg subprocess (segment {segment_num}) finished writing."
                 )
