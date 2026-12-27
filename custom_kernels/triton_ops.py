@@ -11,6 +11,7 @@ Optimized for:
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 import torch
@@ -55,10 +56,12 @@ def _get_triton_cache_version_tag() -> str:
 def _prune_old_triton_cache(cache_root: Path, current_tag: str) -> None:
     """Remove triton_cache subdirectories that belong to an old version stack.
 
-    Only subdirectories whose name does NOT equal *current_tag* and whose
+    Only subdirectories named like a version tag, other than *current_tag*, whose
     content looks like a Triton cache (contains at least one *.cubin or
     *.json file anywhere inside) are removed.  Unknown directories that
-    might be user-created are left untouched.
+    might be user-created are left untouched, and so are the hash-named entries
+    in *cache_root* itself: compile_utils points Triton there, and their hash
+    already includes the Triton version.
     """
     if not cache_root.is_dir():
         return
@@ -68,6 +71,8 @@ def _prune_old_triton_cache(cache_root: Path, current_tag: str) -> None:
             continue
         if child.name == current_tag:
             continue  # keep current version
+        if not re.search(r"_py\d+$", child.name):
+            continue  # not a tag from _get_triton_cache_version_tag()
         # Heuristic: a Triton cache dir contains hash-named subdirs with .cubin / .json
         has_cache_content = any(
             f.suffix in (".cubin", ".json", ".ptx", ".llir")
