@@ -1,7 +1,7 @@
 import traceback
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, NamedTuple, Optional, cast
 import os
 import threading
 import queue
@@ -114,6 +114,60 @@ def _env_flag(name: str) -> bool:
 # Gender-filter telemetry lives at module scope on purpose: a FrameWorker is built
 # per frame, so per-instance counters would reset before they could aggregate (and
 # the "only log on change" guard would never dedupe anything).
+_AUTO_RESTORE_SWAP_SETTINGS = (
+    "SwapModelSelection",
+    "SwapperResSelection",
+    "DFMModelSelection",
+    "PreSwapSharpnessDecimalSlider",
+    "StrengthEnableToggle",
+    "StrengthAmountSlider",
+    "FaceRestorerUltraLightOnnxToggle",
+)
+
+
+class _AutoRestoreSettings(NamedTuple):
+    enable: str
+    auto: str
+    hold: str
+    # A kept strength is only good for these values.
+    depends_on: tuple[str, ...]
+
+
+_AUTO_RESTORE_SETTINGS = {
+    1: _AutoRestoreSettings(
+        enable="FaceRestorerEnableToggle",
+        auto="FaceRestorerAutoEnableToggle",
+        hold="FaceRestorerAutoHoldToggle",
+        depends_on=(
+            *_AUTO_RESTORE_SWAP_SETTINGS,
+            "FaceRestorerTypeSelection",
+            "FaceRestorerDetTypeSelection",
+            "FaceFidelityWeightDecimalSlider",
+            "FaceRestorerAutoSharpAdjustSlider",
+        ),
+    ),
+    2: _AutoRestoreSettings(
+        enable="FaceRestorerEnable2Toggle",
+        auto="FaceRestorerAutoEnable2Toggle",
+        hold="FaceRestorerAutoHold2Toggle",
+        depends_on=(
+            *_AUTO_RESTORE_SWAP_SETTINGS,
+            "FaceRestorerType2Selection",
+            "FaceRestorerDetType2Selection",
+            "FaceFidelityWeight2DecimalSlider",
+            "FaceRestorerAutoSharpAdjust2Slider",
+            # It works on what the first restorer leaves.
+            "FaceRestorerEnable2EndToggle",
+            "FaceRestorerEnableToggle",
+            "FaceRestorerTypeSelection",
+            "FaceRestorerDetTypeSelection",
+            "FaceFidelityWeightDecimalSlider",
+            "FaceRestorerBlendSlider",
+            "FaceRestorerAutoEnableToggle",
+            "FaceRestorerAutoSharpAdjustSlider",
+        ),
+    ),
+}
 _GENDER_LOG_LOCK = threading.Lock()
 _GENDER_TIMING_REPORT_EVERY = 60
 _gender_timing_acc: list[float] = [0.0, 0.0, 0.0]  # total ms, faces, frames
@@ -354,6 +408,7 @@ class FrameWorker(threading.Thread):
         self._BORDER_MASK_128_CACHE_MAX = 8
         # FW-PERF-11: v2.GaussianBlur chain for face_restorer_auto blur fallback (lazy-built)
         self._auto_restore_blur_chain: list[v2.GaussianBlur] | None = None
+        self._face_id_by_bucket: Dict[int, str] = {}
         self._d2h_pin_hwc: torch.Tensor | None = None
         self._d2h_pin_shape: tuple[int, ...] | None = None
 
@@ -3637,6 +3692,20 @@ class FrameWorker(threading.Thread):
         stable_object: Any = None,
     ) -> int:
         """Stable hash slot for PERF-009 (must not use id(ParametersDict) — rebuilt each frame)."""
+        bucket = self._param_bucket_id_of(face_id_str, target_face, stable_object)
+        # The bucket changes when the parameters are copied (markers, paused frame);
+        # what is kept for the whole video goes by the face itself.
+        if face_id_str is None:
+            card = target_face if target_face is not None else stable_object
+            face_id_str = str(getattr(card, "face_id", "") or "")
+        if len(self._face_id_by_bucket) >= 256:
+            self._face_id_by_bucket.clear()
+        self._face_id_by_bucket[bucket] = face_id_str
+        return bucket
+
+    def _param_bucket_id_of(
+        self, face_id_str: str | None, target_face: Any, stable_object: Any
+    ) -> int:
         if face_id_str is not None:
             b = self.parameters.get(face_id_str)
             if isinstance(b, dict):
@@ -7814,6 +7883,7 @@ class FrameWorker(threading.Thread):
         debug: bool,
         debug_info: dict,
         slot_id: int,
+        param_bucket_id: int | None = None,
     ) -> torch.Tensor:
         """
         FW-QUAL-01/02: Shared helper for Restoration-2 auto-blend logic.
@@ -7860,6 +7930,9 @@ class FrameWorker(threading.Thread):
                 automasktoggle2,
                 automaskadjust2,
                 automaskblur2,
+                hold=self._auto_restore_hold_key(
+                    parameters, 2, param_bucket_id, scale_factor2
+                ),
             )
 
             if blur_value2 > 0:
@@ -9890,6 +9963,8 @@ class FrameWorker(threading.Thread):
             if _swap_core_perf is not None:
                 _swap_core_perf.mark("sc_dfl_xseg_calc_masks")
 
+            self._forget_auto_restore_if_off(parameters, face_restorer_param_bucket_id)
+
             # Auto Restore (First Pass)
             if (
                 parameters["FaceRestorerEnableToggle"]
@@ -9921,6 +9996,9 @@ class FrameWorker(threading.Thread):
                     automasktoggle,
                     automaskadjust,
                     automaskblur,
+                    hold=self._auto_restore_hold_key(
+                        parameters, 1, face_restorer_param_bucket_id, scale_factor
+                    ),
                 )
 
                 if blur_value > 0:
@@ -10081,6 +10159,7 @@ class FrameWorker(threading.Thread):
                     debug,
                     debug_info,
                     slot_id=2,
+                    param_bucket_id=face_restorer_param_bucket_id,
                 )
 
             # Expression (After Second)
@@ -10608,6 +10687,7 @@ class FrameWorker(threading.Thread):
                     debug,
                     debug_info,
                     slot_id=2,
+                    param_bucket_id=face_restorer_param_bucket_id,
                 )
 
             # --- MOUTH ENHANCEMENT & ALIGNMENT (POST-RESTORER) ---
@@ -11409,8 +11489,107 @@ class FrameWorker(threading.Thread):
         alpha_map_enable: bool = False,
         alpha_map_strength: float = 0.5,
         alpha_map_blur: int = 7,
+        hold: tuple | None = None,
     ):
-        """Auto-Restorer: Blends between restored and original image based on sharpness."""
+        """Auto-Restorer: Blends between restored and original image based on sharpness.
+
+        ``hold`` (see ``_auto_restore_hold_key``) keeps the strength of the first frames.
+        """
+        held = None
+        if hold is not None:
+            held = self.video_processor.auto_restore_hold.get(*hold)
+        if held is None:
+            held = self._auto_restore_search(
+                original_face_512, swap_original, swap, adjust_sharpness
+            )
+            # A paused frame on its own does not decide for the whole video.
+            if hold is not None and not self.is_single_frame:
+                held = self.video_processor.auto_restore_hold.add(
+                    *hold, self.frame_number, held
+                )
+        prev_alpha, iteration_blur = held
+
+        # Per-pixel alpha map, derived from sharpness distribution
+        if alpha_map_enable and (prev_alpha > 0.0):
+            # Build the *final* composite (for a stable map), then sharpness map of it
+            swap_final = swap * prev_alpha + swap_original * (1 - prev_alpha)
+
+            s_map = self.sharpness_map(
+                swap_final,
+                mask=swap_mask,
+                tenengrad_thresh=0.05,
+                comb_weight=0.5,
+                smooth_kernel=alpha_map_blur
+                if (alpha_map_blur and alpha_map_blur % 2 == 1)
+                else 0,
+            )
+
+            # Mean sharpness inside mask (or global)
+            if swap_mask is not None:
+                m = (
+                    (swap_mask if swap_mask.dim() == 2 else swap_mask.squeeze(0))
+                    .float()
+                    .to(s_map.device)
+                )
+                denom = m.sum().clamp_min(1.0)
+                mu = (s_map * m).sum() / denom
+            else:
+                mu = s_map.mean()
+
+            # Deviation map around mean, scale around prev_alpha
+            dev = (s_map - mu).clamp(-1.0, 1.0)
+            alpha_map = prev_alpha * (1.0 + alpha_map_strength * dev)
+            alpha_map = alpha_map.clamp(0.0, 1.0)
+
+            # Keep outside-face area at scalar prev_alpha (if a mask is provided)
+            if swap_mask is not None:
+                m = (
+                    (swap_mask if swap_mask.dim() == 2 else swap_mask.squeeze(0))
+                    .float()
+                    .to(alpha_map.device)
+                )
+                alpha_map = alpha_map * m + prev_alpha * (1.0 - m)
+
+            return alpha_map.unsqueeze(0), iteration_blur
+
+        # Fallback: scalar like before
+        return prev_alpha, iteration_blur
+
+    def _auto_restore_hold_key(
+        self,
+        parameters: dict,
+        slot_id: int,
+        param_bucket_id: int | None,
+        tform_scale: float,
+    ) -> tuple | None:
+        """Face and settings a kept Auto Restore strength belongs to; None = every frame."""
+        names = _AUTO_RESTORE_SETTINGS[slot_id]
+        face_id = self._face_id_by_bucket.get(param_bucket_id or 0)
+        if not face_id or not parameters.get(names.hold, True):
+            return None
+        if self._face_restorer_skip_for_small_face(parameters, tform_scale):
+            return None  # Not restored: there is nothing to measure.
+        settings = (
+            self.video_processor.media_path,
+            *(parameters.get(name) for name in names.depends_on),
+        )
+        return (face_id, slot_id), settings
+
+    def _forget_auto_restore_if_off(
+        self, parameters: dict, param_bucket_id: int | None
+    ) -> None:
+        """Switched off, Auto Restore measures again when it is switched back on."""
+        face_id = self._face_id_by_bucket.get(param_bucket_id or 0)
+        if not face_id:
+            return
+        for slot_id, names in _AUTO_RESTORE_SETTINGS.items():
+            if not (parameters[names.enable] and parameters[names.auto]):
+                self.video_processor.auto_restore_hold.forget((face_id, slot_id))
+
+    def _auto_restore_search(
+        self, original_face_512, swap_original, swap, adjust_sharpness
+    ) -> tuple[float, int]:
+        """Share of the restored face, or blur step, that matches the original sharpness."""
         # Baseline sharpness of original (subsampled when large — see _sharpness_score_auto_restore)
         scores_original = self._sharpness_score_auto_restore(original_face_512)
         score_new_original = (
@@ -11475,50 +11654,6 @@ class FrameWorker(threading.Thread):
             prev_alpha = alpha
             iteration += 1
 
-        # Per-pixel alpha map, derived from sharpness distribution
-        if alpha_map_enable and (prev_alpha > 0.0):
-            # Build the *final* composite (for a stable map), then sharpness map of it
-            swap_final = swap * prev_alpha + swap_original * (1 - prev_alpha)
-
-            s_map = self.sharpness_map(
-                swap_final,
-                mask=swap_mask,
-                tenengrad_thresh=0.05,
-                comb_weight=0.5,
-                smooth_kernel=alpha_map_blur
-                if (alpha_map_blur and alpha_map_blur % 2 == 1)
-                else 0,
-            )
-
-            # Mean sharpness inside mask (or global)
-            if swap_mask is not None:
-                m = (
-                    (swap_mask if swap_mask.dim() == 2 else swap_mask.squeeze(0))
-                    .float()
-                    .to(s_map.device)
-                )
-                denom = m.sum().clamp_min(1.0)
-                mu = (s_map * m).sum() / denom
-            else:
-                mu = s_map.mean()
-
-            # Deviation map around mean, scale around prev_alpha
-            dev = (s_map - mu).clamp(-1.0, 1.0)
-            alpha_map = prev_alpha * (1.0 + alpha_map_strength * dev)
-            alpha_map = alpha_map.clamp(0.0, 1.0)
-
-            # Keep outside-face area at scalar prev_alpha (if a mask is provided)
-            if swap_mask is not None:
-                m = (
-                    (swap_mask if swap_mask.dim() == 2 else swap_mask.squeeze(0))
-                    .float()
-                    .to(alpha_map.device)
-                )
-                alpha_map = alpha_map * m + prev_alpha * (1.0 - m)
-
-            return alpha_map.unsqueeze(0), iteration_blur
-
-        # Fallback: scalar like before
         return prev_alpha, iteration_blur
 
     def sharpness_score(

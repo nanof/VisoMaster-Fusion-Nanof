@@ -61,6 +61,7 @@ from app.helpers import recording_recovery
 from app.helpers.recording_writer import RecordingWriter, wait_while_working
 from app.helpers.cuda_timeline import nvtx_range
 from app.helpers.gpu_frame import GpuFrame
+from app.helpers.auto_restore_hold import AutoRestoreHold
 from app.helpers.hair_mask_smoother import HairMaskSmoother
 from app.helpers.nvidia_framegen import NVIDIA_FRAMEGEN_METHOD
 from app.helpers.sequential_rotate_stabilizer import SequentialRotateStabilizer
@@ -708,6 +709,8 @@ class VideoProcessor(QObject):
         self.frame_face_boxes: Dict[int, Any] = {}
         self._face_antiflicker = OrderedAntiFlicker()
         self.hair_mask_smoother = HairMaskSmoother()
+        # Kept through pauses, seeks and recordings: only new settings start it over.
+        self.auto_restore_hold = AutoRestoreHold()
 
         # EMA across consecutive *display-ordered* frames when frame enhancer + temporal
         # smooth are on (mitigates per-frame SR flicker; safe with multi-worker decode).

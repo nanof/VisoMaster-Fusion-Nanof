@@ -113,6 +113,15 @@ COMMON_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
             "help": "Adjust sharp calc. mostly needed for over 0, which makes the swap sharper. depends on swap model, restorer model, resolution, face size,...",
         },
+        "FaceRestorerAutoHoldToggle": {
+            "level": 3,
+            "label": "Keep First Strength",
+            "default": True,
+            "parentToggle": "FaceRestorerEnableToggle & FaceRestorerAutoEnableToggle",
+            "requiredToggleValue": True,
+            "help": "Measure the strength on the first 10 frames of each face and keep it for the rest of the video: faster and steadier. "
+            "Turn Auto Restore off and on to measure again from the current position. OFF measures every frame.",
+        },
         "FaceRestorerAutoMaskEnableToggle": {
             "level": 3,
             "label": "Sharpness Mask",
@@ -354,6 +363,15 @@ COMMON_LAYOUT_DATA: Any = {
             "parentToggle": "FaceRestorerEnable2Toggle & FaceRestorerAutoEnable2Toggle",
             "requiredToggleValue": True,
             "help": "Adjust sharp calc. mostly needed for over 0, which makes the swap sharper. depends on swap model, restorer model, resolution, face size,...",
+        },
+        "FaceRestorerAutoHold2Toggle": {
+            "level": 3,
+            "label": "Keep First Strength",
+            "default": True,
+            "parentToggle": "FaceRestorerEnable2Toggle & FaceRestorerAutoEnable2Toggle",
+            "requiredToggleValue": True,
+            "help": "Measure the strength on the first 10 frames of each face and keep it for the rest of the video: faster and steadier. "
+            "Turn Auto Restore off and on to measure again from the current position. OFF measures every frame.",
         },
         "FaceRestorerAutoMask2EnableToggle": {
             "level": 3,
