@@ -308,6 +308,19 @@ def test_scan_detects_settings_read_from_the_wrong_place():
     assert wrong_store_names('control["MuseTalkEnableToggle"]') == set()
 
 
+def test_defaults_are_within_the_range_of_their_slider():
+    # Otherwise the slider can never go back to the default once it is moved.
+    outside = {
+        name: (widget["min_value"], widget["default"], widget["max_value"])
+        for name, widget in WIDGETS.items()
+        if name.endswith("Slider")
+        and not float(widget["min_value"])
+        <= float(widget["default"])
+        <= float(widget["max_value"])
+    }
+    assert outside == {}
+
+
 def test_no_setting_is_defined_twice():
     # The second definition would silently replace the first one.
     repeated = set()
