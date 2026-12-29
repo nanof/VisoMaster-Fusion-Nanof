@@ -747,6 +747,7 @@ class VideoProcessor(QObject):
         self.webcam_frame_processed_signal.connect(self.store_webcam_frame_to_display)
         self.single_frame_processed_signal.connect(self.display_current_frame)
         self.single_frame_processed_signal.connect(self.store_single_frame_to_display)
+        self.processing_stopped_signal.connect(self._restore_full_preview)
 
     def _reset_enhancer_temporal_smooth_state(self) -> None:
         """Drop temporal SR smooth state (seek, buffer flush, stop, enhancer off)."""
@@ -962,10 +963,7 @@ class VideoProcessor(QObject):
                     preview_frame_bgr=blend,
                 )
             else:
-                pixmap = common_widget_actions.get_pixmap_from_frame(
-                    self.main_window, blend
-                )
-                graphics_view_actions.update_graphics_view(self.main_window, pixmap, fn)
+                self._show_playback_frame(blend, fn)
 
     @Slot(object, int, object)
     def _on_neural_rife_async_done(self, out: Any, generation: int, err: Any) -> None:
@@ -1146,10 +1144,7 @@ class VideoProcessor(QObject):
                 preview_frame_bgr=blend,
             )
         else:
-            pixmap = common_widget_actions.get_pixmap_from_frame(
-                self.main_window, blend
-            )
-            graphics_view_actions.update_graphics_view(self.main_window, pixmap, fn)
+            self._show_playback_frame(blend, fn)
 
     @staticmethod
     def _preview_frame_gen_lerp(
@@ -4422,6 +4417,27 @@ class VideoProcessor(QObject):
             return int(min(ready_frames))
         return expected
 
+    def _show_playback_frame(self, frame: numpy.ndarray, frame_number: int) -> None:
+        """Paint a frame of a moving preview, reduced to what the screen can show."""
+        pixmap = common_widget_actions.get_preview_pixmap_from_frame(
+            self.main_window, frame
+        )
+        graphics_view_actions.update_graphics_view(
+            self.main_window, pixmap, frame_number, source_frame=frame
+        )
+
+    @Slot()
+    def _restore_full_preview(self) -> None:
+        """Once stopped, show the last frame with all its pixels: zooming in is sharp."""
+        item = graphics_view_actions.get_base_pixmap_item(self.main_window)
+        if item is None or item.pixmap().devicePixelRatio() == 1.0:
+            return
+        source = graphics_view_actions.get_last_preview_frame_source(self.main_window)
+        if isinstance(source, numpy.ndarray):
+            item.setPixmap(
+                common_widget_actions.get_pixmap_from_frame(self.main_window, source)
+            )
+
     def _skip_export_preview_paint(self, frame_number: int) -> bool:
         """True when this recorded frame should not be painted in the preview.
 
@@ -4889,12 +4905,7 @@ class VideoProcessor(QObject):
                     preview_frame_bgr=frame,
                 )
             else:
-                pixmap = common_widget_actions.get_pixmap_from_frame(
-                    self.main_window, frame
-                )
-                graphics_view_actions.update_graphics_view(
-                    self.main_window, pixmap, _ui_timeline_fn
-                )
+                self._show_playback_frame(frame, _ui_timeline_fn)
         graphics_view_actions.update_pipeline_profile_overlay(
             self.main_window, profile_for_overlay
         )

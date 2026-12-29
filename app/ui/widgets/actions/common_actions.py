@@ -1,3 +1,4 @@
+import math
 from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 import cv2
@@ -667,13 +668,52 @@ def get_pixmap_from_frame(main_window: "MainWindow", frame: np.ndarray):
             QtGui.QImage.Format.Format_Grayscale8,
         )
     else:
-        # Frame in color
-        bytes_per_line = 3 * width
-        q_img = QtGui.QImage(
-            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_RGB888
-        ).rgbSwapped()
+        # Frame in color. OpenCV writes the pixmap's own format straight into the
+        # image: unlike Qt's conversions it releases the GIL, so the workers keep going.
+        q_img = QtGui.QImage(width, height, QtGui.QImage.Format.Format_RGB32)
+        cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2BGRA,
+            dst=np.frombuffer(q_img.bits(), dtype=np.uint8).reshape(height, width, 4),
+        )
     pixmap = QtGui.QPixmap.fromImage(q_img)
     return pixmap
+
+
+# Above this on-screen scale, shrinking the frame costs more than it saves.
+_PREVIEW_REDUCE_MAX_SCALE = 0.75
+
+
+def _reduced_preview_size(width: int, height: int, scale: float) -> tuple[int, int]:
+    """Smallest size covering ``scale`` with exactly the same aspect ratio."""
+    if not 0.0 < scale <= _PREVIEW_REDUCE_MAX_SCALE:
+        return width, height
+    steps = math.gcd(width, height)
+    step = max(1, math.ceil(scale * steps - 1e-6))
+    if step > steps * _PREVIEW_REDUCE_MAX_SCALE:
+        return width, height
+    return width // steps * step, height // steps * step
+
+
+def get_preview_pixmap_from_frame(main_window: "MainWindow", frame: np.ndarray):
+    """Pixmap for a moving preview, with no more pixels than the screen shows.
+
+    A reduced pixmap has a ``devicePixelRatio`` below 1, so it still measures the
+    full frame in the scene: zoom, pan and fit do not notice.
+    """
+    height, width, channel = frame.shape
+    if channel == 3:
+        view = main_window.graphicsViewFrame
+        transform = view.transform()
+        scale = math.hypot(transform.m11(), transform.m12()) * view.devicePixelRatioF()
+        size = _reduced_preview_size(width, height, scale)
+        if size != (width, height):
+            pixmap = get_pixmap_from_frame(
+                main_window, cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+            )
+            pixmap.setDevicePixelRatio(size[0] / width)
+            return pixmap
+    return get_pixmap_from_frame(main_window, frame)
 
 
 def update_gpu_memory_progressbar(main_window: "MainWindow"):

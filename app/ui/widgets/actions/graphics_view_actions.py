@@ -634,8 +634,11 @@ def _record_last_preview_frame_source(
     pixmap: QtGui.QPixmap,
     gpu_blend,
     preview_frame_bgr,
+    source_frame: np.ndarray | None = None,
 ) -> None:
-    if gpu_blend is not None:
+    if source_frame is not None:
+        source = source_frame
+    elif gpu_blend is not None:
         source = gpu_blend[1]
     elif preview_frame_bgr is not None:
         source = preview_frame_bgr
@@ -797,9 +800,11 @@ def update_graphics_view(
     *,
     gpu_blend: tuple[np.ndarray, np.ndarray, float] | None = None,
     preview_frame_bgr: np.ndarray | None = None,
+    source_frame: np.ndarray | None = None,
 ):
+    """``source_frame``: the full BGR frame when ``pixmap`` may be a reduced copy."""
     _record_last_preview_frame_source(
-        main_window, pixmap, gpu_blend, preview_frame_bgr
+        main_window, pixmap, gpu_blend, preview_frame_bgr, source_frame
     )
     _update_graphics_view_impl(
         main_window,
@@ -1008,10 +1013,13 @@ def _update_graphics_view_impl(
     # escalar el pixmap nuevo al bbox antiguo rompe el zoom y rellena con upscale falso.
     if pixmap_item and size_mode == "preserve_previous_pixmap_size":
         pm_prev = pixmap_item.pixmap()
+        # A reduced pixmap already measures the full frame, see
+        # get_preview_pixmap_from_frame: never enlarge it here.
         same_intrinsic = (
             pm_prev is not None
             and not pm_prev.isNull()
             and not pixmap.isNull()
+            and pm_prev.devicePixelRatio() == pixmap.devicePixelRatio() == 1.0
             and pm_prev.width() == pixmap.width()
             and pm_prev.height() == pixmap.height()
         )
