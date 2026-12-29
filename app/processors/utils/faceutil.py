@@ -688,27 +688,51 @@ class FaceAlignmentError(ValueError):
 
 
 def estimate_face_similarity(lmk, template):
-    """Similarity transform ``lmk`` -> ``template``, or ``None`` if degenerate."""
-    lmk = np.asarray(lmk)
-    if lmk.shape != (5, 2) or not np.isfinite(lmk).all():
+    """Similarity transform ``lmk`` -> ``template``, or ``None`` if degenerate.
+
+    Same least-squares fit as ``SimilarityTransform.from_estimate``. For five 2D
+    points it has a closed form, more than ten times faster than the general SVD.
+    This runs several times per face and holds the GIL, so it slows every thread.
+    """
+    lmk = np.asarray(lmk, dtype=np.float64)
+    template = np.asarray(template, dtype=np.float64)
+    if lmk.shape != (5, 2) or template.shape != (5, 2):
         return None
-    try:
-        with np.errstate(over="raise", invalid="raise", divide="raise"):
-            if hasattr(trans.SimilarityTransform, "from_estimate"):
-                tform = trans.SimilarityTransform.from_estimate(lmk, template)
-                # Newer scikit-image returns a falsy FailedEstimation.
-                if not tform:
-                    return None
-            else:
-                tform = trans.SimilarityTransform()
-                if not tform.estimate(lmk, template):
-                    return None
-    except (FloatingPointError, np.linalg.LinAlgError):
+    # Plain floats: NumPy calls cost more than the arithmetic on five points.
+    src = lmk.tolist()
+    dst = template.tolist()
+    src_x = sum(x for x, _ in src) / 5.0
+    src_y = sum(y for _, y in src) / 5.0
+    dst_x = sum(x for x, _ in dst) / 5.0
+    dst_y = sum(y for _, y in dst) / 5.0
+    dot = cross = spread = 0.0
+    for (x, y), (u, v) in zip(src, dst):
+        x -= src_x
+        y -= src_y
+        u -= dst_x
+        v -= dst_y
+        dot += x * u + y * v
+        cross += x * v - y * u
+        spread += x * x + y * y
+    # The relative limit rejects coincident points that differ only by rounding.
+    if (
+        not math.isfinite(spread)
+        or spread <= 1e-12 * (src_x * src_x + src_y * src_y)
+        or not math.isfinite(dot + cross)
+        or (dot == 0.0 and cross == 0.0)
+    ):
         return None
-    matrix = tform.params[0:2, :]
-    if not np.isfinite(matrix).all() or not np.any(matrix[0, :2]):
-        return None
-    return tform
+    a = dot / spread
+    b = cross / spread
+    return trans.SimilarityTransform(
+        matrix=np.array(
+            [
+                [a, -b, dst_x - a * src_x + b * src_y],
+                [b, a, dst_y - b * src_x - a * src_y],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+    )
 
 
 # lmk is prediction; src is template

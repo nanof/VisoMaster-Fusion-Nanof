@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from skimage import transform as trans
 
 from app.processors.face_masks import FaceMasks
 from app.processors.face_swappers import FaceSwappers
@@ -96,6 +97,45 @@ def test_blend_template_follows_face_scale_except_for_alphaface():
         np.testing.assert_array_equal(
             worker._restorer_blend_template(tform, model, p), dst
         )
+
+
+def _reference_similarity(src, dst):
+    if hasattr(trans.SimilarityTransform, "from_estimate"):
+        return trans.SimilarityTransform.from_estimate(src, dst)
+    tform = trans.SimilarityTransform()
+    assert tform.estimate(src, dst)
+    return tform
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_similarity_matches_scikit_image(dtype):
+    rng = np.random.default_rng(3)
+    for index in range(300):
+        template = faceutil.arcface_src[0] * rng.uniform(1.0, 9.0)
+        angle, scale = rng.uniform(-np.pi, np.pi), rng.uniform(0.2, 9.0)
+        rotation = np.array(
+            [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+        )
+        kps = faceutil.arcface_src[0] @ rotation * scale + rng.uniform(0, 3000, 2)
+        kps = kps + rng.normal(0, 4.0 * scale, (5, 2))
+        if index % 3 == 0:  # mirrored points must still give a rotation, not a flip
+            kps[:, 0] = 3000.0 - kps[:, 0]
+        kps = kps.astype(dtype)
+        tform = faceutil.estimate_face_similarity(kps, template)
+        expected = _reference_similarity(
+            kps.astype(np.float64), template.astype(np.float64)
+        )
+        np.testing.assert_allclose(tform(kps), expected(kps), atol=1e-6)
+        assert tform.scale == pytest.approx(expected.scale)
+        assert tform.rotation == pytest.approx(expected.rotation)
+
+
+def test_similarity_rejects_points_that_only_differ_by_rounding():
+    kps = np.full((5, 2), 1000.1)
+    kps[2, 0] = np.nextafter(kps[2, 0], np.inf)
+    assert faceutil.estimate_face_similarity(kps, faceutil.arcface_src[0]) is None
+    huge = faceutil.arcface_src[0].astype(np.float64) * 1e200
+    assert faceutil.estimate_face_similarity(huge, faceutil.arcface_src[0]) is None
 
 
 # --- degenerate landmarks ----------------------------------------------------
