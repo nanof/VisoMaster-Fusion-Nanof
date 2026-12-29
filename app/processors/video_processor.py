@@ -214,6 +214,24 @@ _ISSUE_SCAN_CONTROL_ALLOWLIST = frozenset(
     }
 )
 
+# Settings that change which faces and landmarks playback finds in a frame.
+_DETECTION_CONTROLS = tuple(
+    sorted(
+        _ISSUE_SCAN_CONTROL_ALLOWLIST
+        - {"RecognitionModelSelection", "SimilarityTypeSelection"}
+        | {
+            "DetectorInternalSizeSelection",
+            "PerformanceFastDetectEnableToggle",
+            "PerformanceFastDetectCapSideSelection",
+            "ManualRotationEnableToggle",
+            "SequentialTargetMatchEnableToggle",
+            "RandomTargetMatchEnableToggle",
+        }
+    )
+)
+# About 1-3 KB each.
+_PLAYBACK_DETECTIONS_MAX = 5000
+
 # Preview refresh interval while recording; every frame is still written to the file.
 EXPORT_PREVIEW_INTERVAL_SEC = 0.1
 # Preview: most source time to skip at once when processing is slower than the clip.
@@ -483,6 +501,8 @@ class VideoProcessor(QObject):
         # --- Sequential Detection State ---
         self.last_detected_faces: list[dict] = []
         self._smoothed_kps: dict[int, numpy.ndarray] = {}
+        self._playback_detections: "OrderedDict[int, tuple]" = OrderedDict()
+        self._playback_detections_lock = threading.Lock()
         self._smoothed_dense_kps: dict[int, numpy.ndarray] = {}
         self._smoothed_dense_kps_203: dict[int, numpy.ndarray] = {}
 
@@ -2337,6 +2357,57 @@ class VideoProcessor(QObject):
             )
         )
 
+    def _detection_key(self, frame_shape, control: dict) -> tuple:
+        return (
+            self.media_path,
+            self.media_rotation,
+            tuple(frame_shape[:2]),
+            *(control.get(name) for name in _DETECTION_CONTROLS),
+        )
+
+    def _remember_playback_detection(
+        self, frame_number: int, frame_shape, control: dict, detection: tuple
+    ) -> None:
+        """Keep the faces of a played frame, to show the same ones when it is paused.
+
+        Only for the settings where they depend on the frames played before.
+        """
+        if self.file_type != "video" or not (
+            control.get("KPSSmoothingEnableToggle", True)
+            or int(control.get("FaceDetectionIntervalSlider", 1)) > 1
+        ):
+            return
+        bboxes, kpss_5, *_, track_ids = detection
+        # No track ids at all: detection was not needed, so nothing was searched.
+        if bboxes is None or kpss_5 is None or track_ids is None:
+            return
+        entry = (self._detection_key(frame_shape, control), copy.deepcopy(detection))
+        with self._playback_detections_lock:
+            self._playback_detections[frame_number] = entry
+            self._playback_detections.move_to_end(frame_number)
+            while len(self._playback_detections) > _PLAYBACK_DETECTIONS_MAX:
+                self._playback_detections.popitem(last=False)
+
+    def detection_from_playback(
+        self, frame_number: int, frame_shape, control: dict, *, needs_203: bool
+    ) -> tuple | None:
+        """Faces that playback used in this frame, or None to detect them again."""
+        # A recording must not start from the faces of an earlier playback, and
+        # with manual rotation these faces do not match the rotated image.
+        if (
+            self.file_type != "video"
+            or self.is_processing_segments
+            or control.get("ManualRotationEnableToggle", False)
+        ):
+            return None
+        with self._playback_detections_lock:
+            key, detection = self._playback_detections.get(frame_number, (None, None))
+        if detection is None or key != self._detection_key(frame_shape, control):
+            return None
+        if needs_203 and detection[3] is None:
+            return None
+        return copy.deepcopy(detection)
+
     def _run_sequential_detection(
         self,
         frame_rgb: numpy.ndarray | GpuFrame,
@@ -3139,6 +3210,13 @@ class VideoProcessor(QObject):
                             f"sequential_detect_ms={_det_ms:.2f}",
                             flush=True,
                         )
+
+            self._remember_playback_detection(
+                display_fn,
+                frame_rgb.shape,
+                local_control,
+                (bboxes, kpss_5, kpss, kpss_203, detect_track_ids),
+            )
 
             _fh, _fw = int(frame_rgb.shape[0]), int(frame_rgb.shape[1])
             rr_input_indices = self.compute_feeder_rr_input_indices(

@@ -1,4 +1,5 @@
 import traceback
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 import os
@@ -196,6 +197,25 @@ class _PerfStageCollector:
             f"{parts}ms total={total:.2f}ms",
             flush=True,
         )
+
+
+def _requires_203_landmarks(parameters: Mapping, edit_enabled: bool) -> bool:
+    """True if a feature in use for some face strictly needs the 203 landmarks."""
+    editing = (
+        "FaceEditorEnableToggle",
+        "FaceMakeupEnableToggle",
+        "HairMakeupEnableToggle",
+        "EyeBrowsMakeupEnableToggle",
+        "LipsMakeupEnableToggle",
+    )
+    always = ("FaceExpressionEnableBothToggle", "AutoMouthExpressionEnableToggle")
+    keys = always + editing if edit_enabled else always
+    return any(
+        face_params.get(key, False)
+        for face_params in parameters.values()
+        if isinstance(face_params, Mapping)
+        for key in keys
+    )
 
 
 class FrameWorker(threading.Thread):
@@ -735,12 +755,39 @@ class FrameWorker(threading.Thread):
                 # Store locally
                 self.parameters = local_parameters_copy
                 self.local_control_state_from_feeder = local_control_copy
+                # Lip-sync falls back to these: they must not be of the previous frame.
+                self._detected_bboxes = None
+                self._detected_kpss = None
+                self._detected_kpss_5 = None
+                self._set_precomputed_detection(
+                    self.video_processor.detection_from_playback(
+                        self.frame_number,
+                        self.frame.shape,
+                        local_control_copy,
+                        needs_203=_requires_203_landmarks(
+                            local_parameters_copy,
+                            self.main_window.editFacesButton.isChecked(),
+                        ),
+                    )
+                )
 
                 # Run once
                 self.process_and_emit_task()
             except Exception as e:
                 print(f"[ERROR] Error in {self.name}: {e}")
                 traceback.print_exc()
+            finally:
+                # This worker can be reused for another frame or image.
+                self._set_precomputed_detection(None)
+
+    def _set_precomputed_detection(self, detection: tuple | None) -> None:
+        (
+            self.precomputed_bboxes,
+            self.precomputed_kpss_5,
+            self.precomputed_kpss,
+            self.precomputed_kpss_203,
+            self.precomputed_track_ids,
+        ) = detection or (None,) * 5
 
     def process_and_emit_task(self):
         """
@@ -4503,37 +4550,9 @@ class FrameWorker(threading.Thread):
                 _sequential_match_active
                 and control.get("FaceTrackingEnableToggle", False)
             )
-            # Identify if 203 points are strictly required by an advanced feature
-            requires_203 = False
-            from collections.abc import Mapping
-
-            for face_params in self.parameters.values():
-                if isinstance(face_params, Mapping):
-                    is_face_editor_active = (
-                        edit_button_is_checked_global
-                        and face_params.get("FaceEditorEnableToggle", False)
-                    )
-                    is_expression_active = face_params.get(
-                        "FaceExpressionEnableBothToggle", False
-                    )
-                    is_auto_mouth_active = face_params.get(
-                        "AutoMouthExpressionEnableToggle", False
-                    )
-                    is_makeup_active = edit_button_is_checked_global and (
-                        face_params.get("FaceMakeupEnableToggle", False)
-                        or face_params.get("HairMakeupEnableToggle", False)
-                        or face_params.get("EyeBrowsMakeupEnableToggle", False)
-                        or face_params.get("LipsMakeupEnableToggle", False)
-                    )
-
-                    if (
-                        is_face_editor_active
-                        or is_expression_active
-                        or is_auto_mouth_active
-                        or is_makeup_active
-                    ):
-                        requires_203 = True
-                        break
+            requires_203 = _requires_203_landmarks(
+                self.parameters, edit_button_is_checked_global
+            )
 
             # --- Strict Early Exit (No Targets in Single-Frame) ---
             show_bboxes = control.get(
