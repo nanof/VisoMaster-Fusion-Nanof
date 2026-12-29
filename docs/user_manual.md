@@ -189,7 +189,7 @@ Repositions and scales the original mouth region to fit cleanly inside the swapp
 
 #### 4.5.7 Face Parser Mask
 
-Uses a semantic face parsing model to produce a pixel-accurate mask over the face region. Each parsed area has an independent grow slider (0-30) that controls how much of that region is included in the swap. Available regions are: **Background**, **Face**, **Left/Right Eyebrow**, **Left/Right Eye**, **Eyeglasses**, **Nose**, **Mouth** (inner mouth and tongue), **Upper Lip**, **Lower Lip**, **Neck**, and **Hair**. Additional controls include **Parse at Pipeline End** (runs the mask after the full pipeline rather than before restorers), **Mouth Inside** (keeps the parse inside the mouth boundary), **Background Blur**, **Face Blur**, and **Face Blend** sliders for edge softening and blending.
+Uses a semantic face parsing model to produce a pixel-accurate mask over the face region. Each parsed area has an independent grow slider (0-30) that controls how much of that region is included in the swap. Available regions are: **Face**, **Left/Right Eyebrow**, **Left/Right Eye**, **Eyeglasses**, **Nose**, **Mouth** (inner mouth and tongue), **Upper Lip**, **Lower Lip**, **Neck**, and **Hair**. Additional controls include **Parse at Pipeline End** (runs the mask after the full pipeline rather than before restorers), **Mouth Inside** (keeps the parse inside the mouth boundary), and **Face Blur** and **Face Blend** sliders for edge softening and blending.
 
 #### 4.5.8 Restore Eyes
 
@@ -410,7 +410,6 @@ The toggles below control which landmark groups are included in this region. All
 | **Expression Strength** | Base strength applied when auto-mouth is active. |
 | **Animation Region** | Chooses whether auto-mouth affects `lips` only or `all`. |
 | **Normalize Lips** | Enables lip-ratio normalization for the auto-mouth workflow. |
-| **Mouth Parser / Upper Lip Parser / Lower Lip Parser** | Override the Face Swap parser dilation values for the mouth region while auto-mouth is active. |
 
 ---
 
@@ -427,7 +426,6 @@ Before using the pose and expression sliders, you can configure how the editor r
 | **Pipeline Position** | Chooses where the editor runs in the pipeline: **Beginning**, **After First Restorer**, **After Texture Transfer**, or **After Second Restorer**. |
 | **Crop Scale** | Controls how much surrounding face area is included in the editor crop. |
 | **VY Ratio** | Adjusts the vertical positioning of that crop. |
-| **Blur Amount** | Adds blur to the edited result. |
 | **Enable Face Pose/Expression Editor** | Turns the editor on or off. |
 | **Face Editor Type** | Currently supports **Human-Face**. |
 

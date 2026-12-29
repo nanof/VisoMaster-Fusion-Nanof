@@ -306,3 +306,14 @@ def test_scan_detects_settings_read_from_the_wrong_place():
         assert wrong_store_names(source), source
     assert wrong_store_names('face["parameters"]["SwapModelSelection"]') == set()
     assert wrong_store_names('control["MuseTalkEnableToggle"]') == set()
+
+
+def test_no_setting_is_defined_twice():
+    # The second definition would silently replace the first one.
+    repeated = set()
+    for file in (APP / "ui" / "widgets").glob("*_layout_data.py"):
+        for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Dict):
+                keys = [k.value for k in node.keys if isinstance(k, ast.Constant)]
+                repeated |= {(file.name, k) for k in keys if keys.count(k) > 1}
+    assert repeated == set()
