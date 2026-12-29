@@ -181,3 +181,65 @@ def test_skip_frames_reports_how_many_it_passed() -> None:
     capture = _Capture(frames=5)
     assert misc_helpers.skip_frames(capture, 3) == 3
     assert misc_helpers.skip_frames(capture, 3) == 2
+
+
+def _file_that_ends_early(**changes: object) -> tuple[VideoProcessor, list[str]]:
+    vp = _processor()
+    vp.main_window.control["VideoPlaybackLoopToggle"] = False
+    vp.max_frame_number = 100
+    vp.next_frame_to_display = 80
+    vp._playback_last_fed = 97
+    for name, value in changes.items():
+        setattr(vp, name, value)
+    events: list[str] = []
+    vp.stop_processing = lambda block=False: events.append("stop")
+    vp._end_unreadable_input()
+    return vp, events
+
+
+def test_playback_shows_what_was_read_before_an_unreadable_end() -> None:
+    vp, events = _file_that_ends_early()
+    assert vp.next_frame_to_display == 80
+
+    vp.processing = False  # Only the end-of-media check runs.
+    vp.next_frame_to_display = 97
+    vp.display_next_frame()
+    assert events == []
+
+    vp.next_frame_to_display = 98
+    vp.display_next_frame()
+    assert events == ["stop"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"recording": True},  # The recording drains its own tail.
+        {"_playback_last_fed": None},  # Nothing was read, nothing to wait for.
+    ],
+)
+def test_an_unreadable_end_otherwise_goes_past_the_last_frame(changes) -> None:
+    vp, _ = _file_that_ends_early(**changes)
+    assert vp.next_frame_to_display == 101
+    assert vp._playback_input_end is None
+
+
+def test_a_jump_forgets_the_unreadable_end() -> None:
+    vp, _ = _file_that_ends_early()
+    vp._reset_playback_catchup()
+    assert vp._playback_input_end is None
+
+
+def test_an_unreadable_frame_after_a_jump_falls_back_to_the_ones_before() -> None:
+    vp, _ = _file_that_ends_early(current_frame_number=100)
+    assert vp._step_back_from_unreadable_frame()
+    assert (vp.current_frame_number, vp._feeder_deferred_seek_read) == (99, 99)
+    assert vp._playback_unreadable_from == 100
+    assert vp._step_back_from_unreadable_frame()
+    assert vp.current_frame_number == 98
+    assert not vp._step_back_from_unreadable_frame()  # 97 was already read.
+
+
+def test_recordings_do_not_step_back() -> None:
+    vp, _ = _file_that_ends_early(current_frame_number=100, recording=True)
+    assert not vp._step_back_from_unreadable_frame()

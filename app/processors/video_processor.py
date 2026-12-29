@@ -568,6 +568,9 @@ class VideoProcessor(QObject):
         self._playback_gap_prev: dict[int, int] = {}
         self._playback_gap_next: dict[int, int] = {}
         self._playback_last_fed: int | None = None
+        # Last frame of the preview when the file ends before max_frame_number.
+        self._playback_input_end: int | None = None
+        self._playback_unreadable_from: int | None = None
         self._playback_feed_times: dict[int, float] = {}
         self._playback_latency_sec: float = 0.0
         self._playback_catchup_until: float = 0.0
@@ -3373,6 +3376,12 @@ class VideoProcessor(QObject):
                         seek_before_read = seek_result
                     if self.current_frame_number > self.max_frame_number:
                         break  # End of video
+                    if (
+                        self._playback_unreadable_from is not None
+                        and self.current_frame_number >= self._playback_unreadable_from
+                    ):
+                        self._end_unreadable_input()
+                        break
 
                 # 2. Buffer control
                 # VP-22: Enforce hard cap on frames_to_display to bound memory usage.
@@ -3601,8 +3610,7 @@ class VideoProcessor(QObject):
                                 f"at output frame {self.current_frame_number}/{self.max_frame_number}. "
                                 "Treating this as corrupted input / read-error stop."
                             )
-                        with self.state_lock:
-                            self.next_frame_to_display = self.max_frame_number + 1
+                        self._end_unreadable_input()
                         break
 
                     fn = self.current_frame_number
@@ -3632,12 +3640,12 @@ class VideoProcessor(QObject):
                         not is_segment_mode
                         and fn >= self.max_frame_number - TAIL_TOLERANCE
                     ):
+                        if self._step_back_from_unreadable_frame():
+                            continue
                         print(
                             f"[INFO] Feeder: Read failure near file end (frame={fn}/{self.max_frame_number}), treating as EOF."
                         )
-                        # Advance next_frame_to_display past max to trigger finalization
-                        with self.state_lock:
-                            self.next_frame_to_display = self.max_frame_number + 1
+                        self._end_unreadable_input()
                         break
 
                     # 3) Standard mode: unified read-failure skip logic (no longer
@@ -3659,8 +3667,7 @@ class VideoProcessor(QObject):
                             )
                         else:
                             self.stopped_by_error_limit = True
-                        with self.state_lock:
-                            self.next_frame_to_display = self.max_frame_number + 1
+                        self._end_unreadable_input()
                         if is_segment_mode:
                             self.is_processing_segments = False
                         break
@@ -4132,12 +4139,42 @@ class VideoProcessor(QObject):
         self._playback_gap_next.clear()
         self._playback_feed_times.clear()
         self._playback_last_fed = None
+        self._playback_input_end = None
+        self._playback_unreadable_from = None
         self._playback_latency_sec = 0.0
         self._playback_catchup_until = 0.0
         self._playback_stride = 1.0
         self._playback_ideal_frame = 0.0
         self._playback_last_read_t = 0.0
         self._playback_shown_gap = 1
+
+    def _end_unreadable_input(self) -> None:
+        """The reader cannot go on: finish with the frames it already sent."""
+        with self.state_lock:
+            if (
+                self._is_plain_preview_playback()
+                and self._playback_last_fed is not None
+            ):
+                # Those frames are still being processed or waiting to be shown.
+                self._playback_input_end = self._playback_last_fed
+            else:
+                # A recording drains its pending frames by itself after this.
+                self.next_frame_to_display = self.max_frame_number + 1
+
+    def _step_back_from_unreadable_frame(self) -> bool:
+        """Read the previous frame instead, if the preview had skipped it.
+
+        Catching up with the clock can jump straight to the last frame. When that
+        one cannot be read, the preview would end where the jump started.
+        """
+        frame = int(self.current_frame_number)
+        last = self._playback_last_fed
+        if not self._is_plain_preview_playback() or last is None or frame - 1 <= last:
+            return False
+        self._playback_unreadable_from = frame
+        self.current_frame_number = frame - 1
+        self._feeder_deferred_seek_read = frame - 1
+        return True
 
     def _is_plain_preview_playback(self) -> bool:
         return (
@@ -4432,7 +4469,12 @@ class VideoProcessor(QObject):
                     self.stop_current_segment()  # Segment logic handles its own stop
                     return
             elif (
-                self.next_frame_to_display > self.max_frame_number
+                self.next_frame_to_display
+                > (
+                    self.max_frame_number
+                    if self._playback_input_end is None
+                    else self._playback_input_end
+                )
                 and not self._playback_benchmark_same_frame_active
             ):
                 # --- Default Playback/Recording Stop Logic ---
@@ -5380,6 +5422,7 @@ class VideoProcessor(QObject):
             print("[INFO] Sync: Position reset complete.")
 
         # 7e. Update counters (output frame space when FFmpeg FPS cap is active)
+        self._playback_input_end = None
         if self._used_ffmpeg_cap:
             self.next_frame_to_display = output_start_frame
             self.processing_start_frame = actual_start_frame

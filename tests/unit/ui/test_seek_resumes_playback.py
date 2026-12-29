@@ -102,6 +102,7 @@ def test_loop_restarts_at_the_beginning_when_play_started_midway():
         recording=False,
         next_frame_to_display=101,
         max_frame_number=100,
+        _playback_input_end=None,
         _playback_benchmark_same_frame_active=False,
         # The real stop puts the slider back where playback started.
         stop_processing=lambda block: slider.setValue(70),

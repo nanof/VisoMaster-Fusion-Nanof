@@ -84,6 +84,7 @@ def test_a_frame_stays_in_the_buffer_while_the_encoder_is_behind():
         processing=True,
         next_frame_to_display=10,
         max_frame_number=100,
+        _playback_input_end=None,
         _playback_benchmark_same_frame_active=False,
         target_delay_sec=0.005,
         frames_to_display=frames,
