@@ -6,16 +6,13 @@ FrameWorker (which requires heavy GPU/kornia stubs).  The formulas are taken
 verbatim from the implementation so regressions are caught immediately.
 
 Coverage:
-  Q-BUG-03  _is_kps_valid — NaN / Inf / out-of-bounds guards
   Q-IMP-04  _MIN_FACE_PIXELS — minimum bounding-box side guard
-  Q-QUAL-01 _KPS_EMA_ALPHA  — keypoint EMA smoothing math
   Q-QUAL-03 _COLOR_EMA_ALPHA — AutoColor reference stats EMA math
   Q-QUAL-07 denoiser output clamped to [0, 255]
 """
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 import torch
 
@@ -26,112 +23,7 @@ import torch
 # ---------------------------------------------------------------------------
 
 _MIN_FACE_PIXELS: int = 20  # mirrors FrameWorker._MIN_FACE_PIXELS
-_KPS_EMA_ALPHA: float = 0.35  # mirrors FrameWorker._KPS_EMA_ALPHA
 _COLOR_EMA_ALPHA: float = 0.30  # mirrors FrameWorker._COLOR_EMA_ALPHA
-
-
-def _is_kps_valid(kps, img_h: int, img_w: int) -> bool:
-    """Replica of FrameWorker._is_kps_valid for isolated unit testing."""
-    if kps is None or kps.size == 0:
-        return False
-    if np.any(np.isnan(kps)) or np.any(np.isinf(kps)):
-        return False
-    if np.any(kps[:, 0] < 0) or np.any(kps[:, 0] >= img_w):
-        return False
-    if np.any(kps[:, 1] < 0) or np.any(kps[:, 1] >= img_h):
-        return False
-    return True
-
-
-# ---------------------------------------------------------------------------
-# Q-BUG-03: _is_kps_valid
-# ---------------------------------------------------------------------------
-
-
-class TestIsKpsValid:
-    IMG_H, IMG_W = 480, 640
-
-    def _valid_kps(self) -> np.ndarray:
-        """Five keypoints well inside a 640×480 image."""
-        return np.array(
-            [
-                [100.0, 100.0],
-                [200.0, 100.0],
-                [150.0, 150.0],
-                [110.0, 200.0],
-                [190.0, 200.0],
-            ],
-            dtype=np.float32,
-        )
-
-    def test_valid_kps_returns_true(self):
-        assert _is_kps_valid(self._valid_kps(), self.IMG_H, self.IMG_W) is True
-
-    def test_none_returns_false(self):
-        assert _is_kps_valid(None, self.IMG_H, self.IMG_W) is False
-
-    def test_empty_array_returns_false(self):
-        assert (
-            _is_kps_valid(np.empty((0, 2), dtype=np.float32), self.IMG_H, self.IMG_W)
-            is False
-        )
-
-    def test_nan_in_x_returns_false(self):
-        kps = self._valid_kps()
-        kps[0, 0] = np.nan
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_nan_in_y_returns_false(self):
-        kps = self._valid_kps()
-        kps[2, 1] = np.nan
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_pos_inf_returns_false(self):
-        kps = self._valid_kps()
-        kps[1, 0] = np.inf
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_neg_inf_returns_false(self):
-        kps = self._valid_kps()
-        kps[3, 1] = -np.inf
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_x_negative_returns_false(self):
-        kps = self._valid_kps()
-        kps[0, 0] = -1.0
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_y_negative_returns_false(self):
-        kps = self._valid_kps()
-        kps[0, 1] = -0.5
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_x_equals_width_is_out_of_bounds(self):
-        """x == img_w is invalid (valid range is [0, img_w-1])."""
-        kps = self._valid_kps()
-        kps[0, 0] = float(self.IMG_W)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_y_equals_height_is_out_of_bounds(self):
-        kps = self._valid_kps()
-        kps[0, 1] = float(self.IMG_H)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_x_at_max_valid_pixel_returns_true(self):
-        """x == img_w - 1 is the last valid column."""
-        kps = self._valid_kps()
-        kps[0, 0] = float(self.IMG_W - 1)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is True
-
-    def test_y_at_max_valid_pixel_returns_true(self):
-        kps = self._valid_kps()
-        kps[0, 1] = float(self.IMG_H - 1)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is True
-
-    def test_x_zero_is_valid(self):
-        kps = self._valid_kps()
-        kps[0, 0] = 0.0
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is True
 
 
 # ---------------------------------------------------------------------------
@@ -175,104 +67,6 @@ class TestMinFacePixelsGuard:
     def test_parametrized_sizes(self, w, h, expect_skip):
         bbox = [0.0, 0.0, float(w), float(h)]
         assert (_bbox_shortest_side(bbox) < _MIN_FACE_PIXELS) is expect_skip
-
-
-# ---------------------------------------------------------------------------
-# Q-QUAL-01: keypoint EMA smoothing math
-# ---------------------------------------------------------------------------
-
-
-class TestKpsEMA:
-    def test_first_frame_stores_raw_value(self):
-        """On first detection the smoothed value equals the raw keypoint."""
-        raw = np.array([[100.0, 200.0]], dtype=np.float32)
-        smoothed: dict = {}
-        i = 0
-        if i not in smoothed:
-            smoothed[i] = raw[i].copy()
-        else:
-            smoothed[i] = _KPS_EMA_ALPHA * raw[i] + (1.0 - _KPS_EMA_ALPHA) * smoothed[i]
-        assert np.allclose(smoothed[0], raw[0])
-
-    def test_second_frame_blends_old_and_new(self):
-        """EMA result is between prev and curr values."""
-        prev = np.array([0.0, 0.0], dtype=np.float32)
-        curr = np.array([100.0, 100.0], dtype=np.float32)
-        blended = _KPS_EMA_ALPHA * curr + (1.0 - _KPS_EMA_ALPHA) * prev
-        assert np.all(blended > prev)
-        assert np.all(blended < curr)
-
-    def test_ema_formula_matches_expected(self):
-        prev = np.array([10.0, 20.0], dtype=np.float32)
-        curr = np.array([50.0, 60.0], dtype=np.float32)
-        expected = _KPS_EMA_ALPHA * curr + (1.0 - _KPS_EMA_ALPHA) * prev
-        # With alpha=0.35: 0.35*50 + 0.65*10 = 17.5+6.5 = 24.0
-        assert np.isclose(expected[0], 0.35 * 50.0 + 0.65 * 10.0)
-        assert np.isclose(expected[1], 0.35 * 60.0 + 0.65 * 20.0)
-
-    def test_face_count_change_resets_state(self):
-        """When the number of detected faces changes, the EMA dict resets."""
-        smoothed = {0: np.array([1.0, 2.0]), 1: np.array([3.0, 4.0])}
-        n_faces_new = 1
-        if len(smoothed) != n_faces_new:
-            smoothed = {}
-        assert smoothed == {}
-
-    def test_ema_converges_to_stable_value(self):
-        """Repeated identical input converges the EMA to that value."""
-        target = np.array([77.0, 88.0], dtype=np.float32)
-        val = np.zeros(2, dtype=np.float32)
-        for _ in range(60):
-            val = _KPS_EMA_ALPHA * target + (1.0 - _KPS_EMA_ALPHA) * val
-        assert np.allclose(val, target, atol=0.5)
-
-    def test_alpha_weight_applied_correctly(self):
-        """New value contributes exactly alpha fraction."""
-        prev = np.array([0.0], dtype=np.float32)
-        curr = np.array([1.0], dtype=np.float32)
-        result = _KPS_EMA_ALPHA * curr + (1.0 - _KPS_EMA_ALPHA) * prev
-        assert np.isclose(result[0], _KPS_EMA_ALPHA)
-
-    def test_nan_raw_does_not_contaminate_ema_state(self):
-        """Q-BUG-EMA: a NaN raw detection must NOT update the EMA state.
-
-        Before the fix, blending NaN into the EMA would permanently corrupt it;
-        every subsequent frame would also become NaN and the face would never swap.
-        """
-        IMG_H, IMG_W = 480, 640
-        smoothed: dict = {}
-        smoothed[0] = np.array([300.0, 200.0], dtype=np.float32)  # prior good value
-
-        raw_nan = np.array([np.nan, np.nan], dtype=np.float32)
-        # Simulate the fixed EMA logic: skip update if raw is invalid
-        if not _is_kps_valid(raw_nan.reshape(1, 2), IMG_H, IMG_W):
-            pass  # do NOT update smoothed[0]
-        else:
-            smoothed[0] = (
-                _KPS_EMA_ALPHA * raw_nan + (1.0 - _KPS_EMA_ALPHA) * smoothed[0]
-            )
-
-        # EMA state must still be the prior good value
-        assert not np.any(np.isnan(smoothed[0]))
-        assert np.allclose(smoothed[0], [300.0, 200.0])
-
-    def test_nan_raw_falls_back_to_previous_smoothed(self):
-        """When raw is invalid and a prior smoothed value exists, use it as fallback."""
-        IMG_H, IMG_W = 480, 640
-        kpss_5 = np.array([[np.nan, np.nan]], dtype=np.float32)
-        smoothed: dict = {0: np.array([320.0, 210.0], dtype=np.float32)}
-
-        raw = kpss_5[0]
-        if not _is_kps_valid(raw.reshape(1, 2), IMG_H, IMG_W):
-            if 0 in smoothed:
-                kpss_5[0] = smoothed[0]  # fall back to last good value
-        else:
-            smoothed[0] = _KPS_EMA_ALPHA * raw + (1.0 - _KPS_EMA_ALPHA) * smoothed[0]
-            kpss_5[0] = smoothed[0]
-
-        # kpss_5[0] should now be the previous good smoothed value, not NaN
-        assert _is_kps_valid(kpss_5[0].reshape(1, 2), IMG_H, IMG_W)
-        assert np.allclose(kpss_5[0], [320.0, 210.0])
 
 
 # ---------------------------------------------------------------------------

@@ -5598,10 +5598,18 @@ class VideoProcessor(QObject):
         "_resize_cache",
         "_border_mask_128_cache",
     )
+    # Smoothing over consecutive frames: the next frame or image shown may be any other.
+    _SYNC_WORKER_FRAME_MEMORY_ATTRS = (
+        "_restore_eyes_close_ema",
+        "_restore_eyes_close_pix_max",
+    )
 
     def _finalize_sync_single_frame_worker(self, worker: "FrameWorker") -> None:
-        """Drop per-step GPU caches after synchronous preview (C/V frame step)."""
-        for attr in self._SYNC_WORKER_GPU_CACHE_ATTRS:
+        """Drop what must not reach the next frame after a synchronous preview."""
+        for attr in (
+            *self._SYNC_WORKER_GPU_CACHE_ATTRS,
+            *self._SYNC_WORKER_FRAME_MEMORY_ATTRS,
+        ):
             cache = getattr(worker, attr, None)
             if hasattr(cache, "clear"):
                 cache.clear()

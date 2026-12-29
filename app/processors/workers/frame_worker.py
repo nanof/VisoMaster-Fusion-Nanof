@@ -246,9 +246,6 @@ class FrameWorker(threading.Thread):
     _BICUBIC_INTERP = "bicubic"
     _BILINEAR_INTERP = "bilinear"
 
-    # Q-QUAL-01: EMA alpha for keypoint smoothing
-    _KPS_EMA_ALPHA: float = 0.35
-
     # Q-QUAL-03: EMA alpha for AutoColor reference statistics
     _COLOR_EMA_ALPHA: float = 0.30
 
@@ -421,9 +418,6 @@ class FrameWorker(threading.Thread):
         # Separate dirty-check for VR path — keys differ from standard path
         # so they must not share the same variable or they constantly invalidate each other.
         self._last_vr_scaling_control: dict | None = None
-
-        # Q-QUAL-01: EMA-smoothed keypoints to reduce detection-interval flicker
-        self._smoothed_kps: dict[int, np.ndarray] = {}
 
         # Restore Eyes "smart close": temporal EMA on 203-pt eye aperture ratios (per track).
         self._restore_eyes_close_ema: dict[int, tuple[float, float]] = {}
@@ -4580,30 +4574,6 @@ class FrameWorker(threading.Thread):
             self._detected_kpss = kpss
             self._detected_kpss_5 = kpss_5
 
-            img_h_for_kps_ema = img.shape[-2]
-            img_w_for_kps_ema = img.shape[-1]
-            if isinstance(kpss_5, np.ndarray) and kpss_5.shape[0] > 0:
-                kpss_5 = kpss_5.copy()
-                n_faces = kpss_5.shape[0]
-                if len(self._smoothed_kps) != n_faces:
-                    self._smoothed_kps = {}
-                for _i in range(n_faces):
-                    _raw = kpss_5[_i]
-                    if not self._is_kps_valid(
-                        _raw, img_h_for_kps_ema, img_w_for_kps_ema
-                    ):
-                        if _i in self._smoothed_kps:
-                            kpss_5[_i] = self._smoothed_kps[_i]
-                        continue
-                    if _i in self._smoothed_kps:
-                        self._smoothed_kps[_i] = (
-                            self._KPS_EMA_ALPHA * _raw
-                            + (1.0 - self._KPS_EMA_ALPHA) * self._smoothed_kps[_i]
-                        )
-                    else:
-                        self._smoothed_kps[_i] = _raw.copy()
-                    kpss_5[_i] = self._smoothed_kps[_i]
-
             # STEP 2: Smart Double-Scan for 203 points (fallback path only)
             kpss_203 = None
             if requires_203:
@@ -6106,23 +6076,6 @@ class FrameWorker(threading.Thread):
             original_face_256,
             original_face_128,
         )
-
-    @staticmethod
-    def _is_kps_valid(kps: np.ndarray, img_h: int, img_w: int) -> bool:
-        """Returns False if any keypoint is NaN, Inf, or outside image bounds."""
-        if kps is None or kps.size == 0:
-            return False
-        if np.any(np.isnan(kps)) or np.any(np.isinf(kps)):
-            return False
-
-        """
-        # WE DO NOT CHECK image bounds here anymore.
-        if np.any(kps[:, 0] < 0) or np.any(kps[:, 0] >= img_w):
-            return False
-        if np.any(kps[:, 1] < 0) or np.any(kps[:, 1] >= img_h):
-            return False
-        """
-        return True
 
     @staticmethod
     def _apply_likeness(
