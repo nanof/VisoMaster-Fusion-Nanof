@@ -46,7 +46,8 @@ def window(monkeypatch):
     )
     played = []
 
-    def fake_play(main_window, checked):
+    def fake_play(main_window, checked, resumed):
+        assert resumed  # Not a press of Play: a cancelled build must not start again
         played.append(main_window.videoSeekSlider.value())
         vp.processing = True
 

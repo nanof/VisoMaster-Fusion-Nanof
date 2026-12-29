@@ -38,6 +38,7 @@ def editor(qapp, monkeypatch, tmp_path):
     window.selected_target_face_id = None
     window.markers = {}
     window.control = {}
+    window.models_processor = Mock()
     window.videoSeekSlider = SimpleNamespace(value=lambda: 0)
     window.video_processor = SimpleNamespace(
         processing=False,

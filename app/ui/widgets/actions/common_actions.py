@@ -197,6 +197,14 @@ def sync_parameter_mirror_widgets_only(
             w.blockSignals(False)
 
 
+def _allow_cancelled_builds(
+    main_window: "MainWindow", name: str, old_value, new_value
+) -> None:
+    """Selecting something or turning it on may need a model whose build was cancelled."""
+    if new_value != old_value and (new_value is True or name.endswith("Selection")):
+        main_window.models_processor.forget_cancelled_builds()
+
+
 def update_control(
     main_window: "MainWindow",
     control_name,
@@ -212,6 +220,12 @@ def update_control(
     if main_window.markers.get(current_position):
         main_window.markers[current_position]["control"][control_name] = control_value
 
+    _allow_cancelled_builds(
+        main_window,
+        control_name,
+        main_window.control.get(control_name),
+        control_value,
+    )
     if exec_function:
         # Only execute the function if the value is different from current
         if main_window.control[control_name] != control_value:
@@ -287,6 +301,10 @@ def update_parameter(
         and parameter_name in main_window.current_widget_parameters
     ):
         old_parameter_value = main_window.current_widget_parameters[parameter_name]
+
+    _allow_cancelled_builds(
+        main_window, parameter_name, old_parameter_value, parameter_value
+    )
 
     # --- Update the data dictionaries ---
 

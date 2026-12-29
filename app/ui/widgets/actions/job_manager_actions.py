@@ -880,6 +880,7 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
             f"Failed to load job '{job_name}':\n\n{error_msg}",
         )
         return  # Abort loading
+    main_window.models_processor.forget_cancelled_builds()
 
     # --- Show Progress Dialog ---
     steps = [
@@ -1971,6 +1972,7 @@ def start_job_processor(main_window: "MainWindow", jobs_to_process: list[str] | 
             except Exception as e:
                 print(f"[WARN] Failed to request queue cancellation: {e}")
         return
+    main_window.models_processor.forget_cancelled_builds()
 
     # Save the current workspace state before starting the batch
     print("[INFO] Saving workspace snapshot before starting job processor...")

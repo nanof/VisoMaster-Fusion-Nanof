@@ -51,6 +51,7 @@ def _window(processor: _Processor) -> types.SimpleNamespace:
         markers={},
         videoSeekSlider=types.SimpleNamespace(value=lambda: 0),
         video_processor=processor,
+        models_processor=types.SimpleNamespace(forget_cancelled_builds=lambda: None),
         parameter_widgets={},
         _parameter_widget_mirrors={},
     )

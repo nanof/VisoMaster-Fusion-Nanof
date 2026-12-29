@@ -1315,6 +1315,7 @@ def _make_batch_main_window(*widgets):
         stop_processing=MagicMock(side_effect=lambda: None),
     )
     return SimpleNamespace(
+        models_processor=MagicMock(),
         outputFolderLineEdit=_FakeOutputLineEdit("E:/output"),
         targetVideosList=_FakeBatchList(widgets),
         current_widget_parameters={"Strength": 50},
@@ -1677,7 +1678,7 @@ def test_seek_video_by_seconds_advances_frames_and_resumes_playback(
     monkeypatch.setattr(
         video_actions_env.module,
         "play_video",
-        lambda mw, checked: play_calls.append(checked),
+        lambda mw, checked, resumed=False: play_calls.append(checked),
     )
 
     # Seeking stops playback via on_change_video_seek_slider in the real app;

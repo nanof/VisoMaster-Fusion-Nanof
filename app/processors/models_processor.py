@@ -432,6 +432,8 @@ class ModelsProcessor(QtCore.QObject):
         # TensorRT engine-build dialog. Created lazily on the GUI thread.
         self._trt_build_dialog = None
         self._build_cancel_event = threading.Event()
+        # Models whose build was cancelled: frames do not start it again by themselves.
+        self._cancelled_builds: set[str] = set()
         self._probe_pumping = False
         self._trt_build_session_count = 0
         self._build_time_store = BuildTimeStore(
@@ -1427,6 +1429,14 @@ class ModelsProcessor(QtCore.QObject):
             flush=True,
         )
 
+    def forget_cancelled_builds(self) -> None:
+        """The user asked for something new: cancelled builds may start again.
+
+        Without ``model_lock``: a build holds it for minutes, and this runs on the UI
+        thread, which must stay free for its Cancel button.
+        """
+        self._cancelled_builds.clear()
+
     def load_model(self, model_name, session_options=None):
         """
         Loads an AI model (ONNX) with thread safety.
@@ -1483,6 +1493,12 @@ class ModelsProcessor(QtCore.QObject):
                 self._cancel_pending_unload_locked(model_name)
                 self._cancel_pending_unload_locked(storage_key)
                 return existing_trt
+
+            if storage_key in self._cancelled_builds and self.provider_name in (
+                "TensorRT",
+                "TensorRT-Engine",
+            ):
+                return None
 
             if model_name == "DMDNetTorch":
                 return self.face_restorers.ensure_dmdnet_loaded()
@@ -1641,6 +1657,8 @@ class ModelsProcessor(QtCore.QObject):
                                 self._build_time_store.expected_seconds(model_name)
                                 or -1.0
                             )
+                            # The dialog also clears it, but maybe after the build starts.
+                            self._build_cancel_event.clear()
                             self.build_dialog_show.emit(
                                 "Building TensorRT Cache",
                                 "Building TensorRT engine cache for:\n"
@@ -1710,8 +1728,11 @@ class ModelsProcessor(QtCore.QObject):
                             if build_was_triggered:
                                 self.hide_build_dialog.emit()
                             print(
-                                f"[INFO] TensorRT engine build for {model_name} was cancelled."
+                                f"[INFO] TensorRT engine build for {model_name} was "
+                                "cancelled. Press Play or Record, or select the option "
+                                "again, to build it."
                             )
+                            self._cancelled_builds.add(storage_key)
                             self.models[storage_key] = None
                             return None
                         except Exception:
@@ -2630,6 +2651,7 @@ class ModelsProcessor(QtCore.QObject):
             str: The resolved provider name (may differ from the input when TensorRT
                  is downgraded due to a version constraint).
         """
+        self.forget_cancelled_builds()
         # Release existing ORT sessions whenever the provider is changed so that
         # GPU memory from the old provider is freed before new sessions are allocated.
         _prev_force = self.force_unload_in_progress
@@ -2906,6 +2928,7 @@ class ModelsProcessor(QtCore.QObject):
         to ensure no worker threads are using the models during unload.
         """
         print("[INFO] Clearing GPU Memory: Unloading all models...")
+        self.forget_cancelled_builds()
         self.main_window.video_processor.stop_processing()  # Ensure no workers are active
         self.request_ort_arena_shrink()
 

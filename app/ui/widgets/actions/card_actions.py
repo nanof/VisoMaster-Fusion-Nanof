@@ -232,6 +232,8 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
 
     if video_control_actions.block_if_issue_scan_active(main_window, "find faces"):
         return
+    if clear_removed_faces:  # The Find Faces button, not each image of a batch
+        main_window.models_processor.forget_cancelled_builds()
 
     control = main_window.control.copy()
     video_processor = main_window.video_processor

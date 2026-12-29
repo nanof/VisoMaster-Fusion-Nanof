@@ -594,6 +594,7 @@ def load_parameters_and_settings(
     if data_filename:
         with open(data_filename, "r") as data_file:  # pylint: disable=unspecified-encoding
             data = json.load(data_file)
+            main_window.models_processor.forget_cancelled_builds()
             loaded_parameters = data["parameters"].copy()
             common_widget_actions.strip_control_backed_keys_from_parameters(
                 main_window, loaded_parameters
@@ -675,6 +676,7 @@ def load_saved_workspace(
     if data_filename:
         with open(data_filename, "r") as data_file:  # pylint: disable=unspecified-encoding
             data = json.load(data_file)
+        main_window.models_processor.forget_cancelled_builds()
         saved_auto_swap = main_window.control.get("AutoSwapToggle", False)
         try:
             list_view_actions.clear_stop_loading_input_media(main_window)

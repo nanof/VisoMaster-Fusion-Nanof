@@ -8,6 +8,8 @@ the Face Swap tab (registered as "parameter") silently became per-face parameter
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 pytest.importorskip("PySide6")
@@ -31,6 +33,7 @@ class _MainWindowStub(QtWidgets.QWidget):
         self.markers = {}
         self.selected_target_face_id = None
         self.videoSeekSlider = QtWidgets.QSlider()
+        self.models_processor = Mock()
 
     def register_parameter_section(self, section_id, group_box):
         self.parameter_section_states.setdefault(section_id, False)

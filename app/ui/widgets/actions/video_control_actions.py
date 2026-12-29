@@ -1669,7 +1669,7 @@ def resume_playback_after_seek_if_applicable(main_window: "MainWindow") -> bool:
     main_window.buttonMediaPlay.blockSignals(True)
     main_window.buttonMediaPlay.setChecked(True)
     main_window.buttonMediaPlay.blockSignals(False)
-    play_video(main_window, True)
+    play_video(main_window, True, resumed=True)
     return bool(vp.processing)
 
 
@@ -2023,9 +2023,11 @@ def enable_zoom_and_pan(main_window: "MainWindow", view: QtWidgets.QGraphicsView
     view.setResizeAnchor(QtWidgets.QGraphicsView.ViewportAnchor.AnchorUnderMouse)
 
 
-def play_video(main_window: "MainWindow", checked: bool):
+def play_video(main_window: "MainWindow", checked: bool, resumed: bool = False):
     """
     Starts or stops video/webcam playback in response to the Play button toggle.
+
+    *resumed*: playback goes on by itself after a seek; the user did not press Play.
 
     When *checked* is True: starts playback (or webcam stream) if not already running
     and the slider is not at the end of the video.
@@ -2038,6 +2040,7 @@ def play_video(main_window: "MainWindow", checked: bool):
                 "[WARN] Webcam already streaming. Stopping the stream before restarting."
             )
             video_processor.stop_processing()
+        main_window.models_processor.forget_cancelled_builds()
         print("[INFO] Starting webcam stream processing.")
         set_play_button_icon_to_stop(main_window)
         video_processor.process_webcam()
@@ -2052,6 +2055,8 @@ def play_video(main_window: "MainWindow", checked: bool):
             )
             video_processor.stop_processing()
             return
+        if not resumed:
+            main_window.models_processor.forget_cancelled_builds()
         print("[INFO] Starting video processing.")
         set_play_button_icon_to_stop(main_window)
         video_processor.process_video()
@@ -2138,6 +2143,9 @@ def record_video(main_window: "MainWindow", checked: bool):
             )
             main_window.buttonMediaRecord.setChecked(False)  # Uncheck the button
             return
+        # Not for each item of a batch or a queue: that would ask again every time.
+        if not is_batch_processing and not job_mgr_flag:
+            main_window.models_processor.forget_cancelled_builds()
 
         marker_pairs = main_window.job_marker_pairs
 
@@ -2759,6 +2767,8 @@ def process_swap_faces(main_window: "MainWindow"):
     dialog paints even while the main thread is occupied.  While a restorer loads in
     the background the frame waits for it instead, without holding the UI.
     """
+    if main_window.swapfacesButton.isChecked():
+        main_window.models_processor.forget_cancelled_builds()
     video_processor = main_window.video_processor
     video_processor.process_current_frame(
         synchronous=not is_restorer_loader_busy(main_window)
@@ -2770,6 +2780,8 @@ def process_edit_faces(main_window: "MainWindow"):
 
     Runs synchronously for the same reason as process_swap_faces.
     """
+    if main_window.editFacesButton.isChecked():
+        main_window.models_processor.forget_cancelled_builds()
     video_processor = main_window.video_processor
     video_processor.process_current_frame(
         synchronous=not is_restorer_loader_busy(main_window)
@@ -2858,6 +2870,8 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             main_window,
         )
         return
+
+    main_window.models_processor.forget_cancelled_builds()
 
     # 2. Collect all media paths from the target list
     media_files_to_process = []  # List of tuples: (media_path, file_type)
