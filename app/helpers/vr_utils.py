@@ -4,7 +4,6 @@ from collections import OrderedDict
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torchvision import transforms
 
 from app.helpers.vr_geometry import VRGeometry
 
@@ -46,6 +45,32 @@ _SOBEL_X_KERNEL = torch.tensor(
 _SOBEL_Y_KERNEL = torch.tensor(
     [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], dtype=torch.float32
 ).reshape(1, 1, 3, 3)
+
+
+def _gaussian_weights(kernel_size: int, sigma: float) -> list[float]:
+    half = (kernel_size - 1) / 2
+    x = torch.linspace(-half, half, kernel_size)
+    weights = torch.exp(-0.5 * (x / sigma) ** 2)
+    return (weights / weights.sum()).tolist()
+
+
+def _gaussian_blur_mask(mask: torch.Tensor, weights: list[float]) -> torch.Tensor:
+    """Gaussian blur of a (1, H, W) float mask, one axis at a time.
+
+    Same result as torchvision's GaussianBlur, without a convolution: with cuDNN
+    autotuning on (see custom_kernels), the first full-frame convolution of every
+    worker thread took seconds, enough for short recordings to be cut off empty.
+    """
+    pad = len(weights) // 2
+    for dim, padding in ((-1, (pad, pad, 0, 0)), (-2, (0, 0, pad, pad))):
+        size = mask.shape[dim]
+        padded = F.pad(mask.unsqueeze(0), padding, mode="reflect").squeeze(0)
+        blurred = padded.narrow(dim, pad, size) * weights[pad]
+        for i in range(1, pad + 1):
+            blurred.add_(padded.narrow(dim, pad - i, size), alpha=weights[pad - i])
+            blurred.add_(padded.narrow(dim, pad + i, size), alpha=weights[pad + i])
+        mask = blurred
+    return mask
 
 
 def _get_sobel_kernels(device):
@@ -147,9 +172,9 @@ class PerspectiveConverter:
         self.orig_channels: int = c
         self.geometry = geometry or VRGeometry(frame_height=h, frame_width=w)
         self.sobel_x_kernel, self.sobel_y_kernel = _get_sobel_kernels(self.device)
-        # Bounded LRU cache for GaussianBlur instances (keyed by kernel_size, sigma).
+        # Bounded LRU cache for Gaussian blur weights (keyed by kernel_size, sigma).
         # A plain dict would grow unbounded across frames with varying face sizes.
-        self._blur_cache: OrderedDict[tuple, torch.nn.Module] = OrderedDict()
+        self._blur_cache: OrderedDict[tuple, list[float]] = OrderedDict()
         self._blur_cache_max = 32
 
     def _apply_feathering(
@@ -201,15 +226,12 @@ class PerspectiveConverter:
         if blur_key not in self._blur_cache:
             if len(self._blur_cache) >= self._blur_cache_max:
                 self._blur_cache.popitem(last=False)  # evict oldest
-            self._blur_cache[blur_key] = transforms.GaussianBlur(
-                kernel_size_blur, sigma
-            )
+            self._blur_cache[blur_key] = _gaussian_weights(kernel_size_blur, sigma)
         else:
             # Move to end (most-recently-used) for LRU eviction ordering
             self._blur_cache.move_to_end(blur_key)
 
-        gauss = self._blur_cache[blur_key]
-        feathered_mask = gauss(eroded_mask)
+        feathered_mask = _gaussian_blur_mask(eroded_mask, self._blur_cache[blur_key])
 
         feathered_mask = torch.clamp(feathered_mask, 0.0, 1.0)
 

@@ -423,3 +423,28 @@ def test_round_then_byte_reduces_mean_error():
     err_trunc = (t.byte().float() - nearest).abs().mean().item()
     err_round = (t.clone().round_().byte().float() - nearest).abs().mean().item()
     assert err_round <= err_trunc
+
+
+def test_mask_blur_matches_torchvision():
+    from torchvision.transforms import GaussianBlur
+
+    from app.helpers.vr_utils import _gaussian_blur_mask, _gaussian_weights
+
+    mask = torch.rand(1, 60, 90)
+    blurred = _gaussian_blur_mask(mask, _gaussian_weights(25, 6.0))
+    assert blurred.shape == mask.shape
+    assert torch.allclose(blurred, GaussianBlur(25, 6.0)(mask), atol=1e-5)
+
+
+def test_mask_blur_runs_no_convolution(monkeypatch):
+    """Convolutions this size trigger seconds of cuDNN autotuning per thread."""
+    from app.helpers import vr_utils
+
+    def no_convolution(*_args, **_kwargs):
+        raise AssertionError("the mask blur must not use a convolution")
+
+    monkeypatch.setattr(torch.nn.functional, "conv2d", no_convolution)
+    converter = vr_utils.PerspectiveConverter(
+        np.zeros((64, 128, 3), dtype=np.uint8), torch.device("cpu")
+    )
+    converter._apply_feathering(torch.ones(1, 64, 128, dtype=torch.bool))
