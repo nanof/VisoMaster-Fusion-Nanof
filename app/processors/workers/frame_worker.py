@@ -355,6 +355,7 @@ class FrameWorker(threading.Thread):
 
         # Single-frame data
         self.frame: Any = frame  # Will be None in pool mode until a task is dequeued
+        self.busy = False  # Pool mode: True while a frame is being processed
         self.frame_number = (
             frame_number  # Will be -1 in pool mode until a task is dequeued
         )
@@ -689,6 +690,7 @@ class FrameWorker(threading.Thread):
                     self._hair_frame = self.video_processor.hair_mask_smoother.begin(
                         self.frame_number
                     )
+                    self.busy = True
                     self.process_and_emit_task()
 
                 except queue.Empty:
@@ -703,6 +705,7 @@ class FrameWorker(threading.Thread):
 
                 finally:
                     # This block executes *no matter what* (success, exception, or break)
+                    self.busy = False
                     if self._hair_frame is not None:
                         self.video_processor.hair_mask_smoother.finish(self._hair_frame)
                         self._hair_frame = None

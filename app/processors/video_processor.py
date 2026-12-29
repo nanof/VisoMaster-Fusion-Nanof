@@ -224,6 +224,9 @@ MAX_CONSECUTIVE_ERRORS = (
     300  # Stop reading after this many consecutive frame read failures
 )
 TAIL_PENDING_STALL_TIMEOUT_SEC = 8.0  # Fallback for stuck unfinished_tasks at tail
+# Same, while a worker is still on a frame: loading or building a model can take minutes,
+# and giving up then drops every frame that is left.
+TAIL_BUSY_STALL_TIMEOUT_SEC = 600.0
 
 # Audio-Video Sync: Always use segmented extraction when frames are skipped (perfect sync)
 # Simple extraction used when no frames are skipped (no sync issues)
@@ -6688,15 +6691,19 @@ class VideoProcessor(QObject):
             self.tail_pending_stall_start_sec = now_sec
             return True
 
-        if (
-            now_sec - self.tail_pending_stall_start_sec
-            >= TAIL_PENDING_STALL_TIMEOUT_SEC
-        ):
+        timeout_sec = (
+            TAIL_BUSY_STALL_TIMEOUT_SEC
+            if any(
+                t.is_alive() and getattr(t, "busy", False) for t in self.worker_threads
+            )
+            else TAIL_PENDING_STALL_TIMEOUT_SEC
+        )
+        if now_sec - self.tail_pending_stall_start_sec >= timeout_sec:
             self.tail_force_finalize_due_to_stall = True
             self.tail_pending_stall_start_sec = 0.0
             print(
                 "[WARN] Tail-drain pending tasks stalled for too long "
-                f"({TAIL_PENDING_STALL_TIMEOUT_SEC:.1f}s). Forcing finalization."
+                f"({timeout_sec:.1f}s). Forcing finalization."
             )
             return True
 

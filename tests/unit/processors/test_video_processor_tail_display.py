@@ -1,6 +1,9 @@
 """Recording tail drain writes the expected frame before any later ready frame."""
 
+import time
 from types import SimpleNamespace
+
+import pytest
 
 from app.processors.video_processor import VideoProcessor
 
@@ -89,3 +92,27 @@ def test_a_frame_stays_in_the_buffer_while_the_encoder_is_behind():
     )
     VideoProcessor.display_next_frame(vp)
     assert (frames, vp.next_frame_to_display, len(retries)) == ({10: "frame"}, 10, 1)
+
+
+@pytest.mark.parametrize(
+    ("busy", "alive", "waited_sec", "gives_up"),
+    [
+        (True, True, 60, False),  # Loading a model: the frames left still count.
+        (True, True, 700, True),
+        (False, True, 5, False),
+        (False, True, 9, True),  # Nobody working: the pending count is stuck.
+        (True, False, 9, True),
+    ],
+)
+def test_the_tail_waits_for_a_worker_that_is_still_on_a_frame(
+    busy, alive, waited_sec, gives_up
+):
+    vp = SimpleNamespace(
+        frames_to_display={},
+        worker_threads=[SimpleNamespace(is_alive=lambda: alive, busy=busy)],
+        tail_pending_stall_start_sec=time.perf_counter() - waited_sec,
+        tail_force_finalize_due_to_stall=False,
+        _safe_unfinished_tasks=lambda: 4,
+    )
+    assert VideoProcessor._handle_tail_drain_wait(vp, 0)
+    assert vp.tail_force_finalize_due_to_stall is gives_up
