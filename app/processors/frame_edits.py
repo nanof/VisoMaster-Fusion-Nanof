@@ -75,6 +75,54 @@ def _face_expression_has_active_work(parameters: dict, mode: str) -> bool:
     return False
 
 
+def _lock_gaze_to_camera(
+    motion: torch.Tensor,
+    target_info: dict,
+    rotation: torch.Tensor,
+    eyes_open_ratio: float,
+    strength: float,
+    vertical_offset: float,
+) -> torch.Tensor:
+    """
+    Turn the eyes of ``motion`` (offsets from the target keypoints) to the camera.
+
+    It works on the finished motion, so only ``strength`` decides how far the eyes
+    turn, whatever the other eye settings are. It fades out on closing eyes, to keep
+    blinks, and on faces seen from the side. Constants from upstream's gaze lock.
+    """
+    openness_gate = max(0.0, min(1.0, (eyes_open_ratio - 0.15) / 0.07))
+    if strength * openness_gate <= 0.0:
+        return motion
+
+    # Everything stays in tensors: reading a value back would wait for the GPU.
+    yaw = torch.deg2rad(target_info["yaw"].reshape(()).clamp(-90.0, 90.0))
+    pitch = target_info["pitch"].reshape(())
+    weight = (strength * openness_gate * 1.25 * torch.cos(yaw) ** 2).clamp(0.0, 1.0)
+
+    # Where the camera axis falls for this head pose, as an eye expression offset.
+    camera = rotation[0, 2]
+    gaze_x = camera[0] * 0.035
+    gaze_y = camera[1] * 0.020 - pitch * 0.0003 + vertical_offset * 0.015
+    gaze = torch.stack(
+        [
+            0.040 * torch.tanh(gaze_x / 0.040),
+            0.020 * torch.tanh(gaze_y / 0.020),
+        ]
+    )
+
+    eyes, lids = [11, 15], [13, 16]
+    scale = target_info["scale"].reshape(())
+    current = motion[:, eyes, :2]
+    wanted = scale * (gaze - target_info["exp"][:, eyes, :2])
+    shift = (wanted - current) * weight
+
+    motion = motion.clone()
+    motion[:, eyes, :2] = current + shift
+    # The lids follow part of the vertical turn, or the white of the eye shows.
+    motion[:, lids, 1] += shift[..., 1] * 0.35
+    return motion
+
+
 def _merge_lip_motion_candidates(
     relative_lip_motion: torch.Tensor,
     absolute_retarget_lip_motion: torch.Tensor,
@@ -743,6 +791,7 @@ class FrameEdits:
 
                     if flag_activate_lips:
                         lips_retarget_delta = 0
+                        lips_normalize_delta = 0
                         flag_retarget_lips = parameters.get(
                             "FaceExpressionRetargetingLipsBothEnableToggle", False
                         )
@@ -759,12 +808,36 @@ class FrameEdits:
                                 x_s, c_d_lip * lip_mult, face_editor_type
                             )
 
+                        # Relative motion is added to the mouth of the swapped face. If that
+                        # mouth is already open, close it first or both openings add up.
+                        # Absolute motion replaces the mouth, so it must not be closed.
+                        if flag_relative_lips and parameters.get(
+                            "FaceExpressionNormalizeLipsBothEnableToggle", False
+                        ):
+                            lip_threshold = parameters.get(
+                                "FaceExpressionNormalizeLipsThresholdBothDecimalSlider",
+                                0.03,
+                            )
+                            lip_ratio = faceutil.calc_lip_close_ratio(source_lmk[None])
+                            if lip_ratio[0][0] >= lip_threshold:
+                                lips_normalize_delta = (
+                                    self.models_processor.lp_retarget_lip(
+                                        x_s,
+                                        faceutil.calc_combined_lip_ratio(
+                                            [0.0],
+                                            source_lmk,
+                                            device=self.models_processor.device,
+                                        ),
+                                        face_editor_type,
+                                    )
+                                )
+
                         if flag_relative_lips and flag_retarget_lips:
                             relative_lip_motion = get_component_motion(
                                 lip_indices,
                                 x_d_i_info["exp"],
                                 1.0,
-                                extra_delta=0,
+                                extra_delta=lips_normalize_delta,
                                 is_relative=True,
                                 neutral_ref=lp_lip_array,
                                 use_boost=True,
@@ -793,7 +866,11 @@ class FrameEdits:
                                 lip_indices,
                                 x_d_i_info["exp"],
                                 driving_multiplier_lips,
-                                extra_delta=lips_retarget_delta,
+                                extra_delta=(
+                                    lips_retarget_delta
+                                    if flag_retarget_lips
+                                    else lips_normalize_delta
+                                ),
                                 is_relative=flag_relative_lips,
                                 neutral_ref=lp_lip_array,
                                 use_boost=True,
@@ -822,6 +899,28 @@ class FrameEdits:
                             neutral_factor=neutral_factor_general,
                         )
     
+                    if flag_activate_eyes and parameters.get(
+                        "FaceExpressionCameraGazeToggle", False
+                    ):
+                        accumulated_motion = _lock_gaze_to_camera(
+                            accumulated_motion,
+                            x_s_info,
+                            R_s,
+                            float(max(c_d_eyes_lst[0][0], c_d_eyes_lst[0][1])),
+                            float(
+                                parameters.get(
+                                    "FaceExpressionCameraGazeStrengthDecimalSlider",
+                                    0.50,
+                                )
+                            ),
+                            float(
+                                parameters.get(
+                                    "FaceExpressionCameraGazeVerticalOffsetDecimalSlider",
+                                    0.0,
+                                )
+                            ),
+                        )
+
                 # --- GENERATE FINAL IMAGE ---
                 eps = 0.0
                 raw_eps = os.environ.get("VISIOMASTER_EXPR_SKIP_WARP_EPS", "").strip()

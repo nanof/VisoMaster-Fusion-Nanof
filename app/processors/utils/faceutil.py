@@ -2993,6 +2993,21 @@ def calc_combined_eye_ratio(c_d_eyes_i, source_lmk, device="cuda"):
     return combined_eye_ratio_tensor
 
 
+def calc_combined_eye_ratio_norm(c_d_eyes_i, source_lmk, device="cuda"):
+    """Like ``calc_combined_eye_ratio``, but driven by the most closed eye."""
+    c_s_eyes = calc_eye_close_ratio(source_lmk[None])
+    c_s_eyes_tensor = torch.from_numpy(c_s_eyes).float().to(device)
+
+    # Minimum 0.08 clamp to prevent eyelid mesh overlapping (Z-fighting)
+    target_ratio = max(min(float(c_d_eyes_i[0][0]), float(c_d_eyes_i[0][1])), 0.08)
+    target_tensor = torch.tensor(
+        [[target_ratio]], dtype=torch.float32, device=c_s_eyes_tensor.device
+    )
+
+    # Format: [c_s,eyes, c_d,eyes,i]
+    return torch.cat([c_s_eyes_tensor, target_tensor], dim=1)
+
+
 def calc_independent_eye_ratios(
     c_d_eyes_i: np.ndarray, source_lmk: np.ndarray, device: str = "cuda"
 ) -> tuple[torch.Tensor, torch.Tensor]:

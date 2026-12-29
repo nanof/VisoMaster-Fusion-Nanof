@@ -767,7 +767,6 @@ COMMON_LAYOUT_DATA: Any = {
             "help": "Percentage of expression to add. Swapped Face already has some expression due to swap, adding complet expression is not recommended and slider should be lower than 1.0",
         },
         "FaceExpressionCameraGazeToggle": {
-            "hidden": True,  # nothing uses it yet
             "level": 4,
             "label": "Camera Gaze Lock",
             "default": False,
@@ -775,10 +774,9 @@ COMMON_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
             "parentSelection": "FaceExpressionModeSelection",
             "requiredSelectionValue": "Advanced",
-            "help": "Forces the eyes to look directly at the camera. Overrides original and driving gaze.",
+            "help": "Turns the eyes to the camera instead of following the original gaze. It fades out when the eyes close or look far down, and on faces seen from the side.",
         },
         "FaceExpressionCameraGazeStrengthDecimalSlider": {
-            "hidden": True,  # nothing uses it yet
             "level": 5,
             "label": "Gaze Strength",
             "min_value": "0.00",
@@ -790,10 +788,9 @@ COMMON_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
             "parentSelection": "FaceExpressionModeSelection",
             "requiredSelectionValue": "Advanced",
-            "help": "Controls the strength of the camera gaze lock.",
+            "help": "How far the eyes turn to the camera. 0.00 leaves the gaze as it is.",
         },
         "FaceExpressionCameraGazeVerticalOffsetDecimalSlider": {
-            "hidden": True,  # nothing uses it yet
             "level": 5,
             "label": "Gaze Vertical Fine-Tune",
             "min_value": "-1.00",
@@ -805,7 +802,7 @@ COMMON_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
             "parentSelection": "FaceExpressionModeSelection",
             "requiredSelectionValue": "Advanced",
-            "help": "Micro-adjust the vertical gaze up or down to fix perceptual eye contact issues caused by eyelid shape.",
+            "help": "Moves the locked gaze a little up (negative values) or down (positive values), for faces whose eyelid shape makes them seem to look above or below the camera.",
         },
         "FaceExpressionStableGazeEyesToggle": {
             "level": 4,
@@ -1044,18 +1041,16 @@ COMMON_LAYOUT_DATA: Any = {
             "help": "Multiplier value for Retargeting Lips.",
         },
         "FaceExpressionNormalizeLipsBothEnableToggle": {
-            "hidden": True,  # nothing uses it yet
             "level": 4,
             "label": "Normalize Lips",
             "default": False,
-            "parentToggle": "FaceExpressionEnableBothToggle & FaceExpressionLipsToggle",
+            "parentToggle": "FaceExpressionEnableBothToggle & FaceExpressionLipsToggle & FaceExpressionRelativeLipsToggle",
             "requiredToggleValue": True,
             "parentSelection": "FaceExpressionModeSelection",
             "requiredSelectionValue": "Advanced",
-            "help": "Normalize the lips during the facial restoration process.",
+            "help": "For Relative Position. Closes the mouth of the swapped face before the motion is added, so a mouth that is already open does not stay open or open too much. Neutral Lips Factor also limits this.",
         },
         "FaceExpressionNormalizeLipsThresholdBothDecimalSlider": {
-            "hidden": True,  # nothing uses it yet
             "level": 5,
             "label": "Lips Threshold",
             "min_value": "0.00",
@@ -1063,11 +1058,11 @@ COMMON_LAYOUT_DATA: Any = {
             "default": "0.03",
             "decimals": 2,
             "step": 0.01,
-            "parentToggle": "FaceExpressionNormalizeLipsBothEnableToggle & FaceExpressionEnableBothToggle & FaceExpressionLipsToggle",
+            "parentToggle": "FaceExpressionNormalizeLipsBothEnableToggle & FaceExpressionEnableBothToggle & FaceExpressionLipsToggle & FaceExpressionRelativeLipsToggle",
             "requiredToggleValue": True,
             "parentSelection": "FaceExpressionModeSelection",
             "requiredSelectionValue": "Advanced",
-            "help": "Threshold value for Normalize Lips.",
+            "help": "How open the mouth of the swapped face must be before Normalize Lips closes it.",
         },
         "FaceExpressionGeneralToggle": {
             "level": 3,

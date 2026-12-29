@@ -138,11 +138,6 @@ _HIDDEN_UNUSED = {
     "BackgroundBlurParserSlider",
     "BackgroundParserSlider",
     "FaceEditorBlurAmountSlider",
-    "FaceExpressionCameraGazeStrengthDecimalSlider",
-    "FaceExpressionCameraGazeToggle",
-    "FaceExpressionCameraGazeVerticalOffsetDecimalSlider",
-    "FaceExpressionNormalizeLipsBothEnableToggle",
-    "FaceExpressionNormalizeLipsThresholdBothDecimalSlider",
 }
 
 

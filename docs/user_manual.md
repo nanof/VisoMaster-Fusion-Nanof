@@ -358,6 +358,10 @@ Restores eye movement from the driving face, including blinking, squinting, and 
 - **Eyes Multiplier** (0.0-2.0, default 1.0) - Scales the strength of the retargeting correction. Below 1.0 is gentler; above 1.0 exaggerates it.
 - **Normalize Eyes** (default on, under Retargeting Eyes) - Prevents the retargeting from producing unnaturally wide-open or clamped-shut eyes. **Eyes Threshold** (0.10-1.00, default 0.40) is the open ratio above which a stricter normalization function is used. **Max Open Ratio** (0.00-1.00, default 0.45) hard-caps the maximum eye openness - values below 0.5 tend to look the most natural on swapped faces.
 
+**Camera Gaze Lock** (default off) - Turns the eyes to the camera instead of following the original gaze. It fades out when the eyes close or look far down, and on faces seen from the side.
+- **Gaze Strength** (0.00-1.00, default 0.50) - How far the eyes turn to the camera.
+- **Gaze Vertical Fine-Tune** (-1.00-1.00, default 0.00) - Moves the locked gaze a little up (negative values) or down (positive values).
+
 #### 7.4.2 Restore Brows
 
 Animates eyebrow movement (raise, furrow) from the driving face, independently of the eyes. Brows contribute significantly to conveying emotion, and are only available in Advanced mode.
@@ -376,7 +380,8 @@ Animates lip and mouth movement from the driving face - speech, smiling, and mou
 
 **Retargeting Lips** (default off) - A precision pass that directly matches the lip open/close ratio of the driving face, similar to Retargeting Eyes but for the mouth.
 - **Lips Multiplier** (0.0-2.0, default 1.0) - Strength of the lip retargeting correction.
-- **Normalize Lips** (default off in Advanced mode) - Clamps extreme lip ratios. **Lips Threshold** (0.00-0.20, default 0.03) sets the point at which clamping activates.
+
+**Normalize Lips** (default off in Advanced mode, needs **Relative Position**) - Closes the mouth of the swapped face before the relative motion is added, so a mouth that is already open does not stay open when the driver closes theirs. If both mouths are open, the result can be clearly less open than the original; lower **Neutral Lips Factor** to soften it. **Lips Threshold** (0.00-0.20, default 0.03) sets how open the mouth must be for this to act.
 
 #### 7.4.4 Restore General Face Features
 
