@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import cv2
@@ -221,3 +223,98 @@ def test_only_h264_in_matroska_skips_nvdec(monkeypatch, tmp_path, header, skips_
     )
     nv_video_codec.open_video_capture(str(path), prefer_gpu=True)
     assert opened == ([] if skips_nvdec else [str(path)])
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="needs ffmpeg and ffprobe",
+)
+@pytest.mark.parametrize(
+    "size, written, tag, corrected",
+    [
+        ("1280x720", "bt709", "bt709", True),
+        ("1280x720", "bt601", "rgb", False),  # the older recordings of this app
+        ("1280x720", "bt709", None, True),  # no tag: HD size, HD colors
+        ("640x360", "bt709", "bt709", True),
+        ("640x360", "bt601", None, False),
+        ("1280x720", "bt601", "smpte170m", False),
+    ],
+)
+def test_opencv_reads_the_right_colors(
+    tmp_path, monkeypatch, size, written, tag, corrected
+):
+    monkeypatch.setattr(nv_video_codec, "_correct_colors", lambda: True)
+    path = str(tmp_path / "color.mp4")
+    red, green, blue = 200, 60, 90
+    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
+    color = f"0x{red:02x}{green:02x}{blue:02x}"
+    command += [f"color={color}:s={size}:r=25:d=0.2,format=gbrp"]
+    command += ["-vf", f"scale=out_color_matrix={written}:out_range=tv,format=yuv420p"]
+    command += ["-c:v", "libx264", "-crf", "1"]
+    codes = {None: 2, "bt709": 1, "rgb": 0, "smpte170m": 6}
+    command += ["-bsf:v", f"h264_metadata=matrix_coefficients={codes[tag]}"]
+    subprocess.run([*command, path], check=True)
+
+    cap = misc_helpers.open_video_capture(path, prefer_gpu=False)
+    try:
+        assert isinstance(cap, nv_video_codec.HdVideoCapture) is corrected
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    assert ok
+    # OpenCV rounds by up to 3 levels; the wrong colors are 15 levels off.
+    assert np.abs(frame.mean((0, 1)) - (blue, green, red)).max() < 4
+
+
+@pytest.mark.parametrize("transfer", ["smpte2084", "arib-std-b67"])
+@pytest.mark.parametrize("space", ["bt2020nc", "unknown", ""])
+def test_hdr_videos_are_not_read_in_bt709(transfer, space):
+    colors = nv_video_codec.VideoColors("yuv420p10le", 3840, 2160, space, transfer)
+    assert not nv_video_codec.has_bt709_colors(colors)
+
+
+def test_a_file_ffprobe_cannot_read_is_left_alone(tmp_path):
+    path = tmp_path / "broken.mp4"
+    path.write_bytes(b"nothing")
+    for name in (path, tmp_path / "missing.mp4"):
+        colors = nv_video_codec.probe_video_colors(str(name))
+        assert not nv_video_codec.has_bt709_colors(colors)
+
+
+def test_the_color_option_acts_on_an_open_video(monkeypatch):
+    raw = np.full((4, 4, 3), (90, 60, 200), np.uint8)
+    cap = nv_video_codec.HdVideoCapture(
+        SimpleNamespace(read=lambda: (True, raw.copy()))
+    )
+    for on in (True, False, True):
+        monkeypatch.setattr(nv_video_codec, "_correct_colors", lambda on=on: on)
+        assert np.array_equal(cap.read()[1], raw) is not on
+
+
+@pytest.mark.parametrize(
+    "control, on",
+    [({}, True), ({"HdVideoColorsToggle": False}, False)],
+)
+def test_the_colors_are_corrected_unless_turned_off(control, on):
+    from app.processors.video_processor import VideoProcessor
+
+    vp = SimpleNamespace(main_window=SimpleNamespace(control=control))
+    assert VideoProcessor._correct_colors(vp) is on
+
+
+@pytest.mark.parametrize("playing", [False, True])
+def test_the_color_option_forgets_the_frame_already_read(playing):
+    from app.ui.widgets.actions import control_actions
+
+    cleared = []
+    window = SimpleNamespace(
+        control={},
+        video_processor=SimpleNamespace(
+            file_type="video",
+            processing=playing,
+            _clear_single_frame_preview_caches=lambda: cleared.append(1),
+        ),
+    )
+    control_actions.handle_correct_colors_toggle(window, False)
+    assert window.control["HdVideoColorsToggle"] is False
+    assert bool(cleared) is not playing

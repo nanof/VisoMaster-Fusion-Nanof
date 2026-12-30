@@ -1352,6 +1352,9 @@ def position_preview_overlay_labels(main_window: "MainWindow") -> None:
     if prof_lbl.isVisible():
         prof_lbl.move(max(margin, vw - prof_lbl.width() - margin), margin)
         prof_lbl.raise_()
+    step_times_lbl = getattr(main_window, "step_times_indicator", None)
+    if step_times_lbl is not None and not step_times_lbl.isHidden():
+        step_times_lbl.place()
     settings_lbl = getattr(main_window, "previewActiveSettingsLabel", None)
     if settings_lbl is not None:
         settings_lbl.adjustSize()

@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, TYPE_CHECKING, Optional, Tuple
 from PIL import Image
 from packaging import version
@@ -69,6 +70,13 @@ from app.processors.frame_enhancers import FrameEnhancers
 from app.processors.face_editors import FaceEditors
 from app.processors.face_reaging import FaceReaging
 from app.processors.perform_recast import PerformRecast
+from app.processors.step_times import (
+    model_must_be_alone,
+    model_run,
+    model_starts,
+    step_times,
+    timed,
+)
 from app.processors.utils.dfm_model import DFMModel
 from app.helpers.build_progress import BuildTimeStore, StageTracker
 from app.processors.models_data import (
@@ -364,6 +372,10 @@ _TRT_REL_TIMING_CACHE_FILE = "trt_timing.cache"
 
 class _TrtBuildCancelled(RuntimeError):
     """The user cancelled an in-progress TensorRT engine build."""
+
+
+def _detection_name(_processor, _img, detect_mode="RetinaFace", *_, **__) -> str:
+    return f"Face Detection ({detect_mode})"
 
 
 class ModelsProcessor(QtCore.QObject):
@@ -1572,6 +1584,7 @@ class ModelsProcessor(QtCore.QObject):
                         self._cancel_pending_unload_locked(model_name)
                         self._cancel_pending_unload_locked(storage_key)
                         self._real_model_loads += 1
+                        step_times.model_loaded()
                         if self._vram_trace_enabled:
                             _vram_after = self.device_used_gb()
                             print(
@@ -1906,6 +1919,7 @@ class ModelsProcessor(QtCore.QObject):
                 self._cancel_pending_unload_locked(model_name)
                 self._cancel_pending_unload_locked(storage_key)
                 self._real_model_loads += 1
+                step_times.model_loaded()
                 self.vram_trace(f"LOAD(onnx) {model_name}")
                 self._schedule_ort_warmup_if_enabled(model_name, model_instance)
                 return model_instance
@@ -2015,6 +2029,7 @@ class ModelsProcessor(QtCore.QObject):
                 traceback.print_exc()
                 self.dfm_models[dfm_model] = None
             finally:
+                step_times.model_loaded()
                 self.main_window.model_loaded_signal.emit()
 
             return self.dfm_models.get(dfm_model)
@@ -2796,6 +2811,19 @@ class ModelsProcessor(QtCore.QObject):
         else:
             session.run_with_iobinding(io_binding, run_options)
 
+    @contextmanager
+    def torch_model_run(self):
+        """Around a PyTorch model that runs no ONNX one inside, for the time per step."""
+        with model_run():
+            if self.device != "cuda" or not model_must_be_alone():
+                yield
+                return
+            with self.ort_cuda_inference_lock:
+                torch.cuda.synchronize(self.get_compute_cuda_device_id())
+                model_starts(True)
+                yield
+
+    @model_run()
     def run_session_with_iobinding(self, session, io_binding) -> None:
         """Run ORT with IO binding; serialized on CUDA (global or per-session)."""
         if self.device != "cuda":
@@ -2824,6 +2852,10 @@ class ModelsProcessor(QtCore.QObject):
         _dev_before = self.device_used_gb() if _vram_dbg else 0.0
         try:
             with torch.cuda.device(active_gpu_id):
+                if model_must_be_alone():
+                    # Every other model waits for the same lock, unless it was split.
+                    torch.cuda.synchronize(active_gpu_id)
+                    model_starts(lock is self.ort_cuda_inference_lock)
                 self._run_session_iobinding(session, io_binding)
         finally:
             if _vram_dbg:
@@ -3628,6 +3660,7 @@ class ModelsProcessor(QtCore.QObject):
             return t.to(want, non_blocking=False)
         return t
 
+    @timed(_detection_name, detection=True)
     def run_detect(
         self,
         img,
@@ -3661,6 +3694,7 @@ class ModelsProcessor(QtCore.QObject):
             **kwargs,
         )
 
+    @timed("Landmarks", detection=True)
     def run_detect_landmark(
         self,
         img,
@@ -3675,6 +3709,7 @@ class ModelsProcessor(QtCore.QObject):
             img, bbox, det_kpss, detect_mode, score, from_points, **kwargs
         )
 
+    @timed("Landmarks", detection=True)
     def run_detect_head_bboxes(
         self,
         img: torch.Tensor,
@@ -3696,6 +3731,7 @@ class ModelsProcessor(QtCore.QObject):
         else:
             raise ValueError(f"Face swapper model {face_swapper_model} not found.")
 
+    @timed("Face Recognition", detection=True)
     def run_recognize_direct(
         self, img, kps, similarity_type="Auto", arcface_model="Inswapper128ArcFace"
     ):
@@ -3705,6 +3741,7 @@ class ModelsProcessor(QtCore.QObject):
             img, kps, similarity_type, arcface_model
         )
 
+    @timed("Face Recognition", detection=True)
     def run_recognize_direct_batch(
         self,
         img,

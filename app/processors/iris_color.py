@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from app.helpers.miscellaneous import ParametersDict, read_image_file
+from app.processors.step_times import timed
 
 # MediaPipe face mesh indices, ordered around the visible opening of each eye.
 # https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/python/solutions/face_mesh_connections.py
@@ -584,6 +585,7 @@ def prepare_parameters(
         return params
 
 
+@timed("Iris Color")
 @torch.no_grad()
 def apply(rgb: torch.Tensor, params: dict[str, Any], worker: Any) -> torch.Tensor:
     """Apply per-face iris color correction to a ``[3, 512, 512]`` RGB swap tensor."""

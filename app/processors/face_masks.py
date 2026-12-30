@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from app.processors.external.clipseg import CLIPDensePredT
 from app.processors.models_data import models_dir
+from app.processors.step_times import timed
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -317,7 +318,10 @@ class FaceMasks:
             runner = self._get_faceparser_runner()
             if runner is not None:
                 with torch.no_grad():
-                    with self._get_runner_lock(runner):
+                    with (
+                        self._get_runner_lock(runner),
+                        self.models_processor.torch_model_run(),
+                    ):
                         out = runner(x)
                         labels_512 = out.argmax(dim=1).squeeze(0).to(torch.long)
                         if self.models_processor.uses_cuda_ep_for_thread():
@@ -1177,6 +1181,7 @@ class FaceMasks:
             sigma=blur_k / 3.0,
         ).squeeze(0)
 
+    @timed("Mouth")
     def get_mouth_overlay(self, swap_img, original_img, parameters):
         """
         Public helper to retrieve the mouth overlay based on UI parameters.
@@ -1201,6 +1206,7 @@ class FaceMasks:
 
     # --- Main Mask Processing Pipeline ---
 
+    @timed("Face Parser")
     def process_masks_and_masks(
         self,
         swap_restorecalc: torch.Tensor,
@@ -1619,6 +1625,7 @@ class FaceMasks:
             FaceMasks._seg_guard_weight(face_mask, yaw_deg, model, parameters) > 0.0
         )
 
+    @timed("Occlusion Mask")
     @torch.no_grad()
     def apply_occlusion(
         self,
@@ -1809,7 +1816,8 @@ class FaceMasks:
         if hasattr(self.models_processor, "models_trt"):
             trt_model = self.models_processor.get_trt_native_model(model_key)
             if trt_model is not None:
-                trt_model.run(img, out)
+                with self.models_processor.torch_model_run():
+                    trt_model.run(img, out)
                 return
 
         # 2. Try ONNX Runtime Execution
@@ -1874,6 +1882,7 @@ class FaceMasks:
         else:
             print("[ERROR] FaceParser model not found or failed to load.")
 
+    @timed("DFL XSeg Mask")
     def apply_dfl_xseg(
         self,
         img: torch.Tensor,
@@ -2238,6 +2247,7 @@ class FaceMasks:
 
         return output_tensor
 
+    @timed("Text Masking")
     def run_CLIPs(self, img, CLIPText, CLIPAmount):
         device = img.device
         # --- OPTIMIZATION: Double-Checked Locking Pattern ---
@@ -2271,7 +2281,7 @@ class FaceMasks:
 
         if CLIPText != "":
             prompts = CLIPText.split(",")
-            with torch.no_grad():
+            with torch.no_grad(), self.models_processor.torch_model_run():
                 preds = self.models_processor.clip_session(
                     CLIPimg.repeat(len(prompts), 1, 1, 1), prompts
                 )[0]
@@ -2329,6 +2339,7 @@ class FaceMasks:
         mask = torch.clamp((1 - normalized_distance) * (rx / fr), 0, 1)
         return mask
 
+    @timed("Restore Eyes/Mouth")
     def restore_mouth(
         self,
         img_orig,
@@ -2388,6 +2399,7 @@ class FaceMasks:
         )
         return img_swap
 
+    @timed("Restore Eyes/Mouth")
     def restore_eyes(
         self,
         img_orig,
@@ -2483,6 +2495,7 @@ class FaceMasks:
 
     # --- Difference & Perceptual Loss ---
 
+    @timed("Differencing")
     def apply_fake_diff(
         self,
         swapped_face,
@@ -2536,6 +2549,7 @@ class FaceMasks:
 
         return result.unsqueeze(0)
 
+    @timed("Differencing")
     def apply_perceptual_diff_onnx(
         self,
         swapped_face,

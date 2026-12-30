@@ -9,6 +9,7 @@ import numpy as np
 from torchvision.transforms import v2
 from app.helpers.nvidia_framegen import NvidiaFrameGenerator
 from app.helpers.nvidia_upscale import NvidiaUpscaler
+from app.processors.step_times import timed
 from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
@@ -694,6 +695,7 @@ class FrameEnhancers:
         d[key] = op
         return op
 
+    @timed("Frame Enhancer")
     def enhance_core(self, img, control):
         enhancer_type = control["FrameEnhancerTypeSelection"]
 

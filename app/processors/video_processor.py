@@ -47,7 +47,9 @@ from PySide6.QtGui import QPixmap
 # Internal project imports
 from app.processors.workers.frame_worker import FrameWorker, _env_flag
 from app.processors.restorer_loader import is_restorer_loading
+from app.processors.step_times import TRACKING, step_times
 from app.processors.utils import cuda_sync
+from app.processors.video_utils.key_frames import key_frame_args
 from app.ui.widgets.actions import graphics_view_actions
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import video_control_actions
@@ -678,6 +680,9 @@ class VideoProcessor(QObject):
         # Fallback frame cached during slider seek preview so process_current_frame()
         # can use it when the near-EOF re-read fails (OpenCV seek unreliability).
         self._seek_cached_frame: Optional[Tuple[int, numpy.ndarray]] = None
+        from app.processors.video_utils.nv_video_codec import set_correct_colors_source
+
+        set_correct_colors_source(self._correct_colors)
         # Playback scrub: UI sets latest target; feeder applies seek without stop_processing().
         self._interactive_playback_seek_pending: int | None = None
         # Feeder: seek target to combine with next read_frame (same lock; see manual drop skip).
@@ -3170,19 +3175,20 @@ class VideoProcessor(QObject):
                 )
             )
             _t_seq = time.perf_counter() if perf_on else 0.0
-            (
-                bboxes,
-                kpss_5,
-                kpss,
-                kpss_203,
-                feeder_chw_uint8,
-                detect_track_ids,
-            ) = self._run_sequential_detection(
-                frame_rgb,
-                local_control,
-                local_params,
-                frame_number=int(logical_fn),
-            )
+            with step_times.part("track", TRACKING):
+                (
+                    bboxes,
+                    kpss_5,
+                    kpss,
+                    kpss_203,
+                    feeder_chw_uint8,
+                    detect_track_ids,
+                ) = self._run_sequential_detection(
+                    frame_rgb,
+                    local_control,
+                    local_params,
+                    frame_number=int(logical_fn),
+                )
             if perf_on:
                 if _sync_det:
                     torch.cuda.synchronize()
@@ -6520,6 +6526,11 @@ class VideoProcessor(QObject):
             or getattr(self, "_used_ffmpeg_cap", False)
         )
 
+    def _correct_colors(self) -> bool:
+        """True unless the user turned Correct SDR Video Colors off."""
+        control = getattr(self.main_window, "control", None) or {}
+        return bool(control.get("HdVideoColorsToggle", True))
+
     def _start_recording_ffmpeg_input_stream(
         self,
         start_frame: int,
@@ -6550,6 +6561,15 @@ class VideoProcessor(QObject):
         out_w, out_h = src_w, src_h
         self._ffmpeg_input_upscale_size = None
         vf_filters: list[str] = []
+        if self._correct_colors():
+            from app.processors.video_utils.nv_video_codec import (
+                has_bt709_colors,
+                probe_video_colors,
+            )
+
+            if has_bt709_colors(probe_video_colors(str(self.media_path))):
+                # Same colors as the other readers for the HD videos without a color tag.
+                vf_filters.append("setparams=colorspace=bt709")
         if resample_fps:
             vf_filters.append(f"fps={target_fps:.6f}")
 
@@ -7616,8 +7636,9 @@ class VideoProcessor(QObject):
                     str(ffquality),
                     "-pix_fmt",
                     "yuv420p10le",
+                    # Not only a tag: FFmpeg converts the picture to this matrix.
                     "-colorspace",
-                    "rgb",
+                    "bt709",
                     "-color_primaries",
                     "bt709",
                     "-color_trc",
@@ -7635,21 +7656,29 @@ class VideoProcessor(QObject):
 
         target_matrix = "bt2020" if control["HDREncodeToggle"] else "bt709"
         scale_params = f"in_range=pc:out_range=tv:out_color_matrix={target_matrix}"
+        # Without it, the frames say "unknown" and the options of the encoder are lost.
+        color_tags = (
+            ""
+            if control["HDREncodeToggle"]
+            else ",setparams=color_primaries=bt709:color_trc=bt709"
+        )
 
         if control["FrameEnhancerDownToggle"]:
             args.extend(
                 [
                     "-vf",
-                    f"scale={frame_width_down}x{frame_height_down}:{scale_params}:flags=lanczos+accurate_rnd+full_chroma_int",
+                    f"scale={frame_width_down}x{frame_height_down}:{scale_params}:flags=lanczos+accurate_rnd+full_chroma_int{color_tags}",
                 ]
             )
         else:
             args.extend(
                 [
                     "-vf",
-                    f"scale={scale_params}",
+                    f"scale={scale_params}{color_tags}",
                 ]
             )
+
+        args.extend(key_frame_args(control, self.fps))
 
         # Output file
         if is_segment:
@@ -8955,7 +8984,7 @@ class VideoProcessor(QObject):
                     fps_in=fps,
                     fps_out=fps,
                     process=_process,
-                    video_encoder_args=encoder_args,
+                    video_encoder_args=[*encoder_args, *key_frame_args(ctrl, fps)],
                     has_audio=has_audio,
                     progress=_progress,
                 )
@@ -9106,6 +9135,7 @@ class VideoProcessor(QObject):
             "18",
             "-pix_fmt",
             "yuv420p",
+            *key_frame_args(ctrl, fps_out),
         ]
         if has_audio:
             args.extend(["-map", "0:a:0", "-c:a", "copy"])
@@ -9155,7 +9185,8 @@ class VideoProcessor(QObject):
             ctrl = self.main_window.control
         return [
             "-vf",
-            "scale=in_range=pc:out_range=tv:out_color_matrix=bt709",
+            "scale=in_range=pc:out_range=tv:out_color_matrix=bt709"
+            ",setparams=color_primaries=bt709:color_trc=bt709",
             "-c:v",
             "hevc_nvenc",
             "-preset",
@@ -9266,7 +9297,10 @@ class VideoProcessor(QObject):
                     else lambda a, b, t: fe.run_rife_preview_interpolate(
                         a, b, t, model_key=model_key, strict=True
                     ),
-                    video_encoder_args=encoder_args,
+                    video_encoder_args=[
+                        *encoder_args,
+                        *key_frame_args(ctrl, fps_in * mult),
+                    ],
                     has_audio=has_audio,
                     progress=_progress,
                 )

@@ -913,6 +913,16 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "exec_function": control_actions.handle_pynv_decode_toggle,
             "exec_function_args": [],
         },
+        "HdVideoColorsToggle": {
+            "level": 1,
+            "label": "Correct SDR Video Colors",
+            "default": True,
+            "help": "Only for the videos that the graphics card cannot read, like H.264 in MKV: read them in HD or 4K with their real colors. "
+            "Off, they are read with the colors of SD videos: reds, greens and skin are slightly shifted, in the preview and in the recording. "
+            "Off can be slightly faster with 4K videos and few options on. No effect on SD videos, HDR videos and images.",
+            "exec_function": control_actions.handle_correct_colors_toggle,
+            "exec_function_args": [],
+        },
         "VideoPlaybackCustomFpsToggle": {
             "level": 1,
             "label": "Set Custom Video Playback FPS",
@@ -1288,6 +1298,16 @@ SETTINGS_LAYOUT_DATA: Any = {  # noqa: F811
             "label": "Frame resize to 1920*1080",
             "default": False,
             "help": "Select to resize the video to 1920*1080 (only on 16/9 format)",
+        },
+        "KeyFrameIntervalSlider": {
+            "level": 1,
+            "label": "Key Frame Interval (seconds)",
+            "min_value": "1",
+            "max_value": "10",
+            "default": "4",
+            "step": 1,
+            "help": "Sets the time between two key frames in the recorded video, whatever its frame rate. A key frame is a complete picture, and many video players can only jump from one key frame to the next. "
+            "With a lower value, you can move through the recorded video in smaller steps: 1 lets you jump to any second, while 10 only lets you jump every 10 seconds. Lower values also make the recorded file larger.",
         },
         "OpenOutputToggle": {
             "level": 1,

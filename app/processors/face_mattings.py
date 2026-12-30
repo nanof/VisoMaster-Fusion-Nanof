@@ -13,6 +13,7 @@ from app.helpers.hair_mask_smoother import (
     HairFrame,
     HairMaskSmoother,
 )
+from app.processors.step_times import timed
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -313,6 +314,7 @@ class FaceMattings:
             .clamp(0, 1)
         )
 
+    @timed("Hair Matting")
     @torch.no_grad()
     def apply_hair_matting(
         self,

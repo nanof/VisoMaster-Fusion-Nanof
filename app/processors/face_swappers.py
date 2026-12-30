@@ -865,7 +865,8 @@ class FaceSwappers:
                     raise ValueError(
                         f"InSwapper batched: embedding batch {emb.shape[0]} vs images {B}"
                     )
-                result = torch_model(inp, emb)  # [B, 3, 128, 128] float32
+                with self.models_processor.torch_model_run():
+                    result = torch_model(inp, emb)  # [B, 3, 128, 128] float32
                 output.copy_(result)
                 if self.models_processor.uses_cuda_ep_for_thread():
                     torch.cuda.current_stream().synchronize()

@@ -9,7 +9,7 @@ cannot decode) :func:`open_video_capture` transparently returns a regular
 (``read``/``get``/``set``/``isOpened``/``release``) and decodes on the GPU.
 Besides the speed-up (AV1 in particular, which OpenCV decodes slowly on the
 CPU and seeks very slowly), it converts with the BT.709 matrix, whereas
-OpenCV's bundled FFmpeg always uses BT.601.
+OpenCV's bundled FFmpeg always uses BT.601: ``HdVideoCapture`` corrects that.
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ import os
 import shutil
 import subprocess
 import threading
-from typing import Any, Optional, Tuple, Union
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -611,11 +612,144 @@ def is_h264_in_matroska(media_path: str) -> bool:
     return header.startswith(b"\x1a\x45\xdf\xa3") and b"V_MPEG4/ISO/AVC" in header
 
 
+@dataclass(frozen=True)
+class VideoColors:
+    """What decides the colors of a video, as ffprobe reports it."""
+
+    pix_fmt: str = ""
+    width: int = 0
+    height: int = 0
+    space: str = ""
+    transfer: str = ""
+
+
+_COLORS_CACHE_MAX = 64
+_colors_cache: dict[tuple[str, int, int], VideoColors] = {}
+_colors_cache_lock = threading.Lock()
+
+
+def probe_video_colors(media_path: str) -> VideoColors:
+    """Color tags of the video stream; empty when they cannot be read."""
+    try:
+        stat = os.stat(media_path)
+    except OSError:
+        return VideoColors()
+    key = (str(media_path), stat.st_mtime_ns, stat.st_size)
+    with _colors_cache_lock:
+        known = _colors_cache.get(key)
+    if known is not None:
+        return known
+
+    popen_kw: dict[str, Any] = {}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=pix_fmt,width,height,color_space,color_transfer",
+                "-of",
+                "json",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **popen_kw,
+        )
+        stream = json.loads(result.stdout)["streams"][0]
+        colors = VideoColors(
+            pix_fmt=str(stream.get("pix_fmt") or "").lower(),
+            width=int(stream.get("width") or 0),
+            height=int(stream.get("height") or 0),
+            space=str(stream.get("color_space") or "").lower(),
+            transfer=str(stream.get("color_transfer") or "").lower(),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError):
+        return VideoColors()
+    with _colors_cache_lock:
+        if len(_colors_cache) >= _COLORS_CACHE_MAX:
+            _colors_cache.clear()
+        _colors_cache[key] = colors
+    return colors
+
+
+def has_bt709_colors(colors: VideoColors) -> bool:
+    """Tells if a video has HD colors; without a tag, its size decides, as in players."""
+    if not colors.pix_fmt.startswith(("yuv", "nv", "p0")):
+        return False
+    if colors.space == "gbr":
+        # Not possible in a YUV video: it is how this app tagged its SDR recordings
+        # until the end of 2026, which FFmpeg wrote in BT.601.
+        return False
+    if colors.space and colors.space != "unknown":
+        return colors.space == "bt709"
+    if colors.pix_fmt.startswith("yuvj"):
+        return False
+    if colors.transfer in ("smpte2084", "arib-std-b67"):  # HDR: BT.2020 colors
+        return False
+    return colors.width >= 1280 or colors.height > 576
+
+
+# OpenCV reads every video with the BT.601 colors of SD video. This matrix undoes that
+# and applies the BT.709 colors of HD video, on ``B, G, R`` pixels.
+_BT601_TO_BT709_BGR = np.array(
+    [
+        [1.04180, -0.02769, -0.01411],
+        [0.05840, 0.84505, 0.09655],
+        [-0.01405, -0.07235, 1.08640],
+    ],
+    dtype=np.float32,
+)
+
+
+def _always() -> bool:
+    return True
+
+
+# Asked at every frame, so the option also acts while a video plays.
+_correct_colors: Callable[[], bool] = _always
+
+
+def set_correct_colors_source(wanted: Callable[[], bool]) -> None:
+    """Gives the function that tells if Correct SDR Video Colors is on."""
+    global _correct_colors
+    _correct_colors = wanted
+
+
+class HdVideoCapture:
+    """OpenCV video reader that returns the right colors for BT.709 videos.
+
+    It holds the reader: a Python subclass of ``cv2.VideoCapture`` crashes when freed.
+    """
+
+    def __init__(self, capture: cv2.VideoCapture) -> None:
+        self._capture = capture
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._capture, name)
+
+    def read(self, *args: Any) -> Tuple[bool, Optional[np.ndarray]]:
+        ok, frame = self._capture.read(*args)
+        if not ok or frame is None or not _correct_colors():
+            return ok, frame
+        if frame.ndim == 3 and frame.shape[2] == 3:
+            frame = cv2.transform(frame, _BT601_TO_BT709_BGR)
+        return ok, frame
+
+
 def open_video_capture(
     media_path: str,
     prefer_gpu: bool = True,
     gpu_id: Optional[int] = None,
-) -> Union[NvVideoCapture, cv2.VideoCapture]:
+) -> Union[NvVideoCapture, cv2.VideoCapture, HdVideoCapture]:
     """Opens a video file using NVDEC (``NvVideoCapture``) with OpenCV fallback.
 
     Falls back automatically to ``cv2.VideoCapture`` when:
@@ -641,4 +775,6 @@ def open_video_capture(
     cap_cv = cv2.VideoCapture(media_path)
     if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
         cap_cv.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+    if cap_cv.isOpened() and has_bt709_colors(probe_video_colors(str(media_path))):
+        return HdVideoCapture(cap_cv)
     return cap_cv

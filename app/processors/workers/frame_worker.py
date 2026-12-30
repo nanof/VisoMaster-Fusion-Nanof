@@ -24,6 +24,13 @@ import torch.nn.functional as F
 import cv2
 
 from app.processors import iris_color
+from app.processors.step_times import (
+    OTHER,
+    phase,
+    shared_model_run,
+    step_times,
+    timed,
+)
 from app.processors.utils import faceutil
 from app.processors.utils import cuda_sync
 
@@ -205,6 +212,14 @@ def _report_gender_filter_outcome(mode: str, skipped: int, total: int) -> None:
         f"{total} detected face(s).",
         flush=True,
     )
+
+
+def _batched_swap_name(*args, **_) -> str:
+    return f"Swap ({args[6]})"
+
+
+def _secondary_swap_name(_worker, _faces, _face_512, sec_model, *_, **__) -> str:
+    return f"Swap ({sec_model})"
 
 
 class _GatherPrePrimaryRestorer(BaseException):
@@ -914,9 +929,12 @@ class FrameWorker(threading.Thread):
                     _t0 = time.perf_counter() if _perf_log else 0.0
 
                     # Process Frame (returns BGR, uint8)
-                    processed_frame_bgr_np_uint8 = self.process_frame(
-                        local_control_state, self.stop_event
-                    )
+                    with step_times.part("swap", OTHER, paused=self.is_single_frame):
+                        processed_frame_bgr_np_uint8 = self.process_frame(
+                            local_control_state, self.stop_event
+                        )
+                    if not self.is_single_frame:
+                        step_times.frame_finished()
 
                     if _perf_log:
                         if (
@@ -1024,6 +1042,7 @@ class FrameWorker(threading.Thread):
         finally:
             self.models_processor.clear_thread_gpu_index()
 
+    @timed("Denoiser")
     def _apply_denoiser_pass(
         self,
         image_tensor_cxhxw_uint8: torch.Tensor,
@@ -1747,6 +1766,7 @@ class FrameWorker(threading.Thread):
             final_bgr = self._pipeline_upscaler_apply_bgr(final_bgr, control)
         return final_bgr
 
+    @timed("Upscaler")
     def _pipeline_upscaler_apply_bgr(self, bgr: np.ndarray, control: dict) -> np.ndarray:
         """Last-stage FlashVSR / SeedVR2. Never raises; returns ``bgr`` unchanged on failure."""
         try:
@@ -1766,13 +1786,15 @@ class FrameWorker(threading.Thread):
                     self._pipeline_upscaler_gone_logged = True
                 return bgr
             self._pipeline_upscaler_gone_logged = False
-            return engine.apply_bgr(bgr, control, frame_number=self.frame_number)
+            with shared_model_run():
+                return engine.apply_bgr(bgr, control, frame_number=self.frame_number)
         except Exception as e:
             if not getattr(self, "_pipeline_upscaler_err_logged", False):
                 print(f"[WARN] Pipeline upscaler frame hook failed: {e}")
                 self._pipeline_upscaler_err_logged = True
             return bgr
 
+    @timed("Lip Sync")
     def _musetalk_apply_bgr(
         self,
         bgr: np.ndarray,
@@ -1852,12 +1874,13 @@ class FrameWorker(threading.Thread):
             if recording:
                 apply_kwargs["request_timeout_s"] = None
             use_bboxes = bboxes if bboxes is not None else self._musetalk_bboxes()
-            return engine.apply_frame_bgr(
-                bgr,
-                self.frame_number,
-                use_bboxes,
-                **apply_kwargs,
-            )
+            with shared_model_run():
+                return engine.apply_frame_bgr(
+                    bgr,
+                    self.frame_number,
+                    use_bboxes,
+                    **apply_kwargs,
+                )
         except Exception as e_mt:
             if not getattr(self, "_musetalk_frame_err_logged", False):
                 print(f"[WARN] MuseTalk frame hook failed: {e_mt}")
@@ -4153,6 +4176,7 @@ class FrameWorker(threading.Thread):
         finally:
             specs.clear()
 
+    @timed("Swap (Inswapper128)")
     def _run_inswapper128_batched_plane_swap_all(
         self,
         img: torch.Tensor,
@@ -4300,6 +4324,7 @@ class FrameWorker(threading.Thread):
             prefetched_prev_list=prev_hwc_list,
         )
 
+    @timed(_batched_swap_name)
     def _run_ort_256_swapper_batched_plane_swap_all(
         self,
         img: torch.Tensor,
@@ -8773,6 +8798,7 @@ class FrameWorker(threading.Thread):
         weight = (float(alpha) * (0.15 + 0.85 * radial)).clamp(0.0, 1.0)
         return torch.lerp(primary01, secondary01, weight)
 
+    @timed(_secondary_swap_name)
     def _run_secondary_swapper_inference(
         self,
         original_faces: tuple,
@@ -8996,6 +9022,7 @@ class FrameWorker(threading.Thread):
             "warning",
         )
 
+    @timed("Face Alignment")
     def swap_core(
         self,
         img: torch.Tensor,
@@ -9230,6 +9257,7 @@ class FrameWorker(threading.Thread):
             )
 
         # --- SWAPPING INFERENCE ---
+        phase(f"Swap ({swapper_model})")
         _ran_primary_swap = False
         _skipped_primary_from_cache = False
         if isinstance(_preview_cache, dict) and isinstance(
@@ -9412,6 +9440,7 @@ class FrameWorker(threading.Thread):
                 _swap_core_perf.mark("sc_secondary_swap")
 
         # --- DYNAMIC MASKS INITIALIZATION ---
+        phase("Masks and Blending")
         current_swap_h, current_swap_w = swap.shape[1], swap.shape[2]
 
         yaw_deg, pitch_deg = faceutil.calc_face_yaw_pitch(kps_5)
@@ -9644,6 +9673,7 @@ class FrameWorker(threading.Thread):
         # FW-PERF-11: defer clone until we know it is needed (lazy snapshot)
         swap_original = None
 
+        @timed("Masks and Blending")
         def _swap_core_after_primary_restorer(
             swap_restorecalc_in: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -10235,6 +10265,7 @@ class FrameWorker(threading.Thread):
             )
 
             # --- AUTO COLOR (Mask 512) ---
+            phase("AutoColor Transfer")
             # FW-QUAL-12: AutoColorEnableToggle runs here — BEFORE FaceParser mask is applied
             # to the global swap_mask (the EndingColorTransfer runs at the end, AFTER the
             # FaceParser end-pass and the final swap_mask re-calculation, so it operates on a
@@ -10313,6 +10344,7 @@ class FrameWorker(threading.Thread):
                     )
 
             # --- TRANSFER TEXTURE ---
+            phase("Transfer Texture")
             if parameters.get("TransferTextureEnableToggle", False):
                 # 1. Ensure resolutions match target 512x512
                 if swap.shape[-1] != 512:
@@ -10495,6 +10527,7 @@ class FrameWorker(threading.Thread):
                 texture_mask_view = (1.0 - mask_final_512).clone()
 
             # --- DIFFERENCING ---
+            phase("Differencing")
             if parameters.get("DifferencingEnableToggle", False):
                 if swap.shape[-1] != 512:
                     swap = t512_mask(swap)
@@ -10604,6 +10637,7 @@ class FrameWorker(threading.Thread):
             )
 
             # --- COLOR CORRECTIONS ---
+            phase("Color Adjustments")
             if parameters["ColorEnableToggle"]:
                 swap = torch.unsqueeze(swap, 0).contiguous()
                 swap = v2.functional.adjust_gamma(
@@ -10645,6 +10679,7 @@ class FrameWorker(threading.Thread):
             swap = swap.float()
 
             # --- RESTORATION 2 (END) ---
+            phase("Masks and Blending")
             # FW-QUAL-01/02: duplicated ~60-line block extracted to _apply_restorer_with_auto
             if (
                 parameters["FaceRestorerEnable2Toggle"]
@@ -11019,6 +11054,7 @@ class FrameWorker(threading.Thread):
             if _swap_core_perf is not None:
                 _swap_core_perf.mark("sc_tail_view_maskpost")
 
+            phase("Paste Back")
             # --- UNTRANSFORM (PASTE BACK): ROI + affine on patch (faster than full-frame warp)
             _tinv = cast(np.ndarray, tform.inverse.params)
             if alphaface_scale_val != 1.0:
@@ -11476,6 +11512,7 @@ class FrameWorker(threading.Thread):
         ).squeeze(0)
         return self.sharpness_score(small)
 
+    @timed("Auto Restore")
     def face_restorer_auto(
         self,
         original_face_512,  # [3,H,W], float in [0..255]

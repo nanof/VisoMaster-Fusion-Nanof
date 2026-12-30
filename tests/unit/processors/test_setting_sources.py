@@ -194,6 +194,7 @@ def test_vr180_is_processed_with_swap_and_edit_off(monkeypatch, vr180, expected)
     worker.name = "test"
     worker.frame = np.zeros((4, 8, 3), dtype=np.uint8)
     worker.frame_number = 0
+    worker.is_single_frame = False
     worker.worker_stream = None
     worker.stop_event = threading.Event()
     worker.local_control_state_from_feeder = {"VR180ModeEnableToggle": vr180}

@@ -33,6 +33,8 @@ import torch
 import torch.nn.functional as nnF
 import torchvision.transforms.v2.functional as F
 
+from app.processors.step_times import timed
+
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
 
@@ -65,6 +67,7 @@ class FaceDetailer:
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------
+    @timed("Face Detailer")
     @torch.no_grad()
     def apply(
         self, img_chw_uint8: torch.Tensor, control: dict[str, Any]

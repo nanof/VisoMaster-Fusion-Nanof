@@ -596,6 +596,13 @@ def move_slider_to_previous_nearest_marker(main_window: "MainWindow"):
     move_slider_to_nearest_marker(main_window, "previous")
 
 
+def show_step_times(main_window: "MainWindow", shown: bool) -> None:
+    """Turn the time per step on or off, also during a recording."""
+    indicator = getattr(main_window, "step_times_indicator", None)
+    if indicator is not None:
+        indicator.set_shown(shown)
+
+
 def add_scan_review_controls(main_window: "MainWindow"):
     """Creates a collapsible second row of scan/review controls."""
     if hasattr(main_window, "scanToolsToggleButton"):
@@ -630,6 +637,22 @@ def add_scan_review_controls(main_window: "MainWindow"):
         "mediaControlsTransportLayout",
         main_window.horizontalLayoutMediaButtons,
     )
+
+    step_times_button = QtWidgets.QPushButton("Bench")
+    step_times_button.setCheckable(True)
+    step_times_button.setFlat(True)
+    step_times_button.setToolTip(
+        "Show over the picture how many milliseconds each step takes per frame\n"
+        "(detection, swap, restorer, masks...), slowest first.\n"
+        "It is an average of the last seconds, while playing or recording: let it\n"
+        "run for about ten seconds, and do not expect exact figures.\n"
+        "On pause nothing is timed: the last figures stay.\n"
+        "It is never in the recorded video."
+    )
+    step_times_button.toggled.connect(lambda on: show_step_times(main_window, on))
+    main_window.stepTimesButton = step_times_button
+
+    media_layout.addWidget(step_times_button)
     media_layout.addWidget(toggle_button)
     if hasattr(main_window, "_sync_media_controls_balance"):
         main_window._sync_media_controls_balance()

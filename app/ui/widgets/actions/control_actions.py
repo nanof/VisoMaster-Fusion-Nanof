@@ -434,6 +434,18 @@ def handle_pynv_decode_toggle(main_window: "MainWindow", enabled: bool) -> None:
         print(f"[INFO] Video decoding switched to {backend}.")
 
 
+def handle_correct_colors_toggle(main_window: "MainWindow", enabled: bool) -> None:
+    """Forget the frame already read, so the picture shows the other colors at once."""
+    # update_control() runs exec_function before storing the value.
+    main_window.control["HdVideoColorsToggle"] = bool(enabled)
+    vp = getattr(main_window, "video_processor", None)
+    if vp is None or getattr(vp, "file_type", None) != "video":
+        return
+    if getattr(vp, "processing", False) or getattr(vp, "is_processing_segments", False):
+        return
+    vp._clear_single_frame_preview_caches()
+
+
 def set_video_playback_fps(main_window: "MainWindow", set_video_fps=False):
     # print("Called set_video_playback_fps()")
     if set_video_fps and main_window.video_processor.media_capture:

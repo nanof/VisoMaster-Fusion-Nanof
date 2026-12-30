@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
+import pytest
 
 from app.processors.video_processor import VideoProcessor
 from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
@@ -24,8 +25,7 @@ def test_preview_fps_cap_controls_default_to_thirty() -> None:
     assert settings["PreviewFpsCapEnableToggle"]["default"] is False
     assert settings["PreviewMaxFpsSlider"]["default"] == "30"
     assert (
-        settings["PreviewMaxFpsSlider"]["parentToggle"]
-        == "PreviewFpsCapEnableToggle"
+        settings["PreviewMaxFpsSlider"]["parentToggle"] == "PreviewFpsCapEnableToggle"
     )
 
 
@@ -58,14 +58,13 @@ def test_audio_wall_clock_advances_in_capped_processing_space() -> None:
     processor.next_frame_to_display = 15
     processor.max_frame_number = 300
 
-    with patch(
-        "app.processors.video_processor.time.perf_counter", return_value=12.0
-    ):
+    with patch("app.processors.video_processor.time.perf_counter", return_value=12.0):
         assert processor._expected_frame_from_wall_clock() == 75
 
 
 def test_preview_fps_cap_ffmpeg_stream_seeks_in_output_time() -> None:
     processor = _capped_processor()
+    processor.main_window = SimpleNamespace(control={})
     processor.media_path = "input.mp4"
     processor.media_capture = SimpleNamespace(
         get=lambda prop: {
@@ -91,6 +90,7 @@ def test_preview_fps_cap_ffmpeg_stream_seeks_in_output_time() -> None:
 
 def test_preview_fps_cap_ffmpeg_stream_scales_with_lanczos() -> None:
     processor = _capped_processor()
+    processor.main_window = SimpleNamespace(control={})
     processor.media_path = "input.mp4"
     processor.media_capture = SimpleNamespace(
         get=lambda prop: {
@@ -123,6 +123,7 @@ def test_scaled_decode_ffmpeg_omits_fps_filter_and_does_not_remap_frames() -> No
     processor.recording_source_fps = 30.0
     processor.fps = 30.0
     processor.media_rotation = 0
+    processor.main_window = SimpleNamespace(control={})
     processor.media_path = "input.mp4"
     processor.media_capture = SimpleNamespace(
         get=lambda prop: {
@@ -152,3 +153,38 @@ def test_scaled_decode_ffmpeg_omits_fps_filter_and_does_not_remap_frames() -> No
     assert processor._used_ffmpeg_cap is False
     assert processor.ffmpeg_input_width == 960
     assert processor.ffmpeg_input_height == 540
+
+
+@pytest.mark.parametrize(
+    "option, tag, corrected",
+    [(True, "", True), (True, "smpte170m", False), (False, "", False)],
+)
+def test_ffmpeg_stream_reads_hd_videos_without_a_color_tag_as_bt709(
+    monkeypatch, option, tag, corrected
+) -> None:
+    from app.processors.video_utils import nv_video_codec
+
+    processor = _capped_processor()
+    processor.main_window = SimpleNamespace(control={"HdVideoColorsToggle": option})
+    processor.media_path = "input.mp4"
+    processor.media_capture = SimpleNamespace(
+        get=lambda prop: {
+            cv2.CAP_PROP_FRAME_WIDTH: 1920,
+            cv2.CAP_PROP_FRAME_HEIGHT: 1080,
+        }.get(prop, 0)
+    )
+    processor.ffmpeg_input_sp = None
+    processor.ffmpeg_input_prefetched_frame = None
+    monkeypatch.setattr(
+        nv_video_codec,
+        "probe_video_colors",
+        lambda _: nv_video_codec.VideoColors("yuv420p", 1920, 1080, tag),
+    )
+    with patch(
+        "app.processors.video_processor.subprocess.Popen",
+        return_value=SimpleNamespace(stdout=SimpleNamespace()),
+    ) as popen:
+        assert processor._start_recording_ffmpeg_input_stream(60, 30.0, None)
+    args = popen.call_args.args[0]
+    filters = args[args.index("-vf") + 1].split(",")
+    assert (filters[0] == "setparams=colorspace=bt709") is corrected

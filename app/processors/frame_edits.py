@@ -6,6 +6,7 @@ import torch
 import numpy as np
 from torchvision.transforms import v2
 
+from app.processors.step_times import timed
 from app.processors.utils import faceutil
 from app.processors.face_editors import (
     expression_lp_stitch_profile_scope,
@@ -230,6 +231,7 @@ class FrameEdits:
         biased[:, -1] = torch.clamp(biased[:, -1] + bias, min=0.0)
         return biased
 
+    @timed("Expression Restorer")
     def apply_face_expression_restorer(
         self,
         driving: torch.Tensor,
@@ -1050,6 +1052,7 @@ class FrameEdits:
 
         return smoothed
 
+    @timed("Expression Restorer")
     def apply_perform_recast(
         self,
         driving: torch.Tensor,
@@ -1287,6 +1290,7 @@ class FrameEdits:
         out = out.type(torch.float32)
         return out
 
+    @timed("Face Editor")
     def swap_edit_face_core(
         self,
         img: torch.Tensor,
@@ -1555,6 +1559,7 @@ class FrameEdits:
 
         return img
 
+    @timed("Face Editor")
     def swap_edit_face_core_makeup(
         self,
         img: torch.Tensor,
@@ -1631,6 +1636,7 @@ class FrameEdits:
 
         return img
 
+    @timed("Face Shaping")
     @torch.no_grad()
     def apply_face_shaping_gpu(
         self, img: torch.Tensor, kps: np.ndarray, parameters: dict

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from app.processors.step_times import shared_model_run, timed
 from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
@@ -147,6 +148,7 @@ class FaceAttributes:
         )
         return results[0]
 
+    @timed("Gender Filter")
     def classify_faces_gender(
         self,
         img_chw: torch.Tensor,
@@ -333,5 +335,6 @@ class FaceAttributes:
         inp = np.ascontiguousarray(
             batch.detach().to(device="cpu", copy=False).numpy(), dtype=in_np_dtype
         )
-        preds = ort_session.run(["fc1"], {"data": inp})[0]
+        with shared_model_run():
+            preds = ort_session.run(["fc1"], {"data": inp})[0]
         return np.asarray(preds, dtype=np.float32).reshape(int(batch.shape[0]), -1)

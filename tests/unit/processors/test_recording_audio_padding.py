@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from collections import defaultdict
@@ -191,3 +192,58 @@ def test_hdr_recording_keeps_the_colours_and_is_marked_as_hdr(tmp_path, resize):
     for i, bgr in enumerate(colours):
         shown = decoded[decoded.shape[0] // 2, i * step + step // 2]
         assert np.abs(shown.astype(int) - bgr).max() <= 6
+
+
+def _has_hevc_nvenc():
+    if not shutil.which("ffmpeg"):
+        return False
+    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.1"]
+    command += ["-c:v", "hevc_nvenc", "-f", "null", "-"]
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("resize", [False, True])
+def test_sdr_recording_keeps_the_colours_in_hd_players(tmp_path, resize):
+    if not _has_hevc_nvenc():
+        pytest.skip("needs an NVIDIA encoder")
+    vp = _segment_processor(tmp_path)
+    vp.main_window.control.update(
+        FFPresetsSDRSelection="p5", FrameEnhancerDownToggle=resize
+    )
+    _make_media(tmp_path / "input.mp4", 90, 3.0)
+    colours = [(40, 40, 200), (50, 190, 40), (210, 60, 30), (128, 128, 128)]
+    frame = np.zeros((256, 256, 3), np.uint8)
+    for i, bgr in enumerate(colours):
+        frame[:, i * 64 : (i + 1) * 64] = bgr
+    vp.current_frame = frame
+    out = tmp_path / "segment.mp4"
+
+    assert VideoProcessor.create_ffmpeg_subprocess(vp, str(out))
+    vp.recording_sp.communicate(frame.tobytes() * 60)
+
+    assert vp.recording_sp.returncode == 0
+    info = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries"]
+        + ["stream=width,height,color_range,color_space,color_transfer,color_primaries"]
+        + ["-of", "json", str(out)],
+        check=True,
+        capture_output=True,
+    ).stdout
+    stream = json.loads(info)["streams"][0]
+    assert stream["color_range"] == "tv"
+    for tag in ("color_space", "color_transfer", "color_primaries"):
+        assert stream[tag] == "bt709"
+    # Read as BT.709 whatever the tag says, like the players do with HD videos.
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(out), "-frames:v", "1"]
+        + ["-vf", "setparams=colorspace=bt709,scale=in_range=tv:out_range=pc"]
+        + ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    height, width = stream["height"], stream["width"]
+    picture = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
+    for i, bgr in enumerate(colours):
+        x = (2 * i + 1) * width // 8
+        assert np.abs(picture[height // 2, x].astype(int) - bgr).max() <= 5

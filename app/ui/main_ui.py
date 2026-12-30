@@ -47,6 +47,7 @@ from app.ui.widgets.event_filters import (
     ListWidgetEventFilter,
 )
 from app.ui.widgets import ui_workers
+from app.ui.widgets.step_times_indicator import StepTimesIndicator
 from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
 from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
 from app.processors import iris_color
@@ -386,6 +387,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
         )
         self.previewPipelineProfileLabel.setVisible(False)
+        self.step_times_indicator = StepTimesIndicator(
+            self.graphicsViewFrame, below=self.previewPipelineProfileLabel
+        )
 
         self.pipelineProfileDock = QtWidgets.QDockWidget("Pipeline profile", self)
         self.pipelineProfileDock.setObjectName("PipelineProfileDock")
@@ -1338,6 +1342,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         cancel_restorer_load(self)
         list_view_actions.stop_filter_workers(self)
+        self.step_times_indicator.set_shown(False)
         # Closing is not discarding: offer the recording on the next start.
         self.video_processor.keep_unfinished_recording = True
         self.video_processor.stop_processing()
@@ -1433,6 +1438,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.theatreModeButton,
         ]
         text_utility_buttons = [
+            getattr(self, "stepTimesButton", None),
             getattr(self, "scanToolsToggleButton", None),
         ]
 
@@ -1664,10 +1670,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             button.show()
             self.mediaControlsMainLayout.addWidget(button)
 
-        scan_tools_button = getattr(self, "scanToolsToggleButton", None)
-        if scan_tools_button is not None:
-            scan_tools_button.show()
-            self.mediaControlsMainLayout.addWidget(scan_tools_button)
+        for name in ("stepTimesButton", "scanToolsToggleButton"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.show()
+                self.mediaControlsMainLayout.addWidget(button)
 
         self._media_controls_layout_installed = True
         self._queue_media_controls_balance()

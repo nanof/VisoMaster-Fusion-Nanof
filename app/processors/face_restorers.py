@@ -15,6 +15,7 @@ from skimage import transform as trans
 import kornia.geometry.transform as kgm
 
 from app.processors.models_data import compound_models_mapping
+from app.processors.step_times import timed
 from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
@@ -64,6 +65,14 @@ class _CodeFormerDirectRunner:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return self._model(x, fidelity_weight=self._fw)
+
+
+def _restorer_name(_restorers, _face, _det_type, restorer_type, *_, **__) -> str:
+    return str(restorer_type)
+
+
+def _batched_restorer_name(_restorers, _faces, restorer_type, *_, **__) -> str:
+    return str(restorer_type)
 
 
 class FaceRestorers:
@@ -210,7 +219,7 @@ class FaceRestorers:
                     .to(device=dev, dtype=dtype)
                 )
                 with torch.no_grad(), amp_ctx:
-                    with self._dmdnet_lock:
+                    with self._dmdnet_lock, self.models_processor.torch_model_run():
                         sp_256, sp_128, sp_64 = model.memorize(sp, loc_sp)
             except Exception as e:
                 if "DMDNetSpWarn" not in self._warned_models:
@@ -222,7 +231,7 @@ class FaceRestorers:
 
         try:
             with torch.no_grad(), amp_ctx:
-                with self._dmdnet_lock:
+                with self._dmdnet_lock, self.models_processor.torch_model_run():
                     ge, gs = model(
                         lq=lq,
                         loc=loc_t,
@@ -586,7 +595,7 @@ class FaceRestorers:
         if runner is None:
             return False
         with torch.no_grad():
-            with self._custom_inference_lock:
+            with self._custom_inference_lock, self.models_processor.torch_model_run():
                 result = runner(image)
         output.copy_(result)
         return True
@@ -625,7 +634,7 @@ class FaceRestorers:
         if runner is None:
             return False
         with torch.no_grad():
-            with self._custom_inference_lock:
+            with self._custom_inference_lock, self.models_processor.torch_model_run():
                 result = runner(image)
         output.copy_(result)
         return True
@@ -956,6 +965,7 @@ class FaceRestorers:
 
         return net_outs
 
+    @timed(_restorer_name)
     @torch.inference_mode()
     def apply_facerestorer(
         self,
@@ -1887,6 +1897,7 @@ class FaceRestorers:
                 return False
         return True
 
+    @timed(_batched_restorer_name)
     @torch.inference_mode()
     def try_apply_facerestorer_batched_original_stack(
         self,
@@ -2164,7 +2175,10 @@ class FaceRestorers:
                 image = image.to(device=dev, dtype=torch.float32).contiguous()
                 runner = self._get_codeformer_runner(model, w)
                 with torch.no_grad():
-                    with self._get_runner_lock(model):
+                    with (
+                        self._get_runner_lock(model),
+                        self.models_processor.torch_model_run(),
+                    ):
                         try:
                             if runner is not None:
                                 result = runner(image)
