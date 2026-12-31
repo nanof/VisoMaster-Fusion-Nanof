@@ -1159,6 +1159,60 @@ def get_video_rotation(media_path: str) -> int:
     return 0
 
 
+_START_TIMES_CACHE_MAX = 64
+_start_times_cache: dict[tuple[str, int, int], tuple[float, float]] = {}
+
+
+def probe_video_start_times(media_path: str) -> tuple[float, float] | None:
+    """When the first video frame and the whole file start, in seconds.
+
+    None when ffprobe cannot tell. Both are 0 in most files, but not in many .ts
+    recordings, nor when the picture starts later than the sound.
+    """
+    try:
+        stat = os.stat(media_path)
+    except OSError:
+        return None
+    key = (str(media_path), stat.st_mtime_ns, stat.st_size)
+    known = _start_times_cache.get(key)
+    if known is not None:
+        return known
+
+    popen_kw: Dict[str, Any] = {}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=start_time:format=start_time",
+                "-of",
+                "json",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **popen_kw,
+        )
+        data = json.loads(result.stdout)
+        file_start = float(data["format"].get("start_time") or 0.0)
+        video_start = float(data["streams"][0].get("start_time") or file_start)
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError):
+        return None
+    while len(_start_times_cache) >= _START_TIMES_CACHE_MAX:
+        _start_times_cache.pop(next(iter(_start_times_cache)))
+    _start_times_cache[key] = (video_start, file_start)
+    return video_start, file_start
+
+
 def _apply_frame_rotation(frame: np.ndarray, angle: int) -> np.ndarray:
     """Applies OpenCV rotation to a frame based on a metadata angle."""
     # The 'rotation: 90' tag typically implies a counter-clockwise rotation

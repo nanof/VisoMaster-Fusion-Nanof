@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from app.helpers import miscellaneous as misc_helpers
 from app.helpers import recording_recovery
 from app.processors.video_processor import VideoProcessor
 
@@ -809,3 +810,76 @@ def test_finalize_segment_concatenation_autosave_uses_incomplete_output_suffix(
     assert saved_workspaces == [
         str(tmp_path / "output" / "final_output_incomplete.mp4.json")
     ]
+
+
+@pytest.mark.parametrize(
+    "start_times, seek, trim",
+    [
+        ((0.0, 0.0), 13.0, "atrim=start=13.000000"),
+        ((1.421333, 1.4), 13.021333, "atrim=start=14.421333"),  # .ts recording
+        ((0.521, 0.0), 13.521, "atrim=start=13.521000"),  # picture later than sound
+        (None, 13.0, None),
+    ],
+)
+def test_live_sound_starts_at_the_requested_time(monkeypatch, start_times, seek, trim):
+    # Alone, ffplay's -ss starts at the key frame before the requested time.
+    monkeypatch.setattr(
+        "app.helpers.miscellaneous.probe_video_start_times", lambda _: start_times
+    )
+    processor = VideoProcessor.__new__(VideoProcessor)
+    processor.media_path = "clip.mp4"
+    processor.main_window = SimpleNamespace(
+        control={"LiveSoundVolumeDecimalSlider": 1.0}
+    )
+
+    args = processor._live_sound_args(13.0, 1.25)
+
+    assert float(args[args.index("-ss") + 1]) == pytest.approx(seek)
+    filters = args[args.index("-af") + 1].split(",")
+    assert filters == [*([trim] if trim else []), "volume=1.0", "atempo=1.25"]
+
+
+def test_live_sound_from_the_beginning_is_not_trimmed(monkeypatch):
+    monkeypatch.setattr(
+        "app.helpers.miscellaneous.probe_video_start_times", lambda _: (0.0, 0.0)
+    )
+    processor = VideoProcessor.__new__(VideoProcessor)
+    processor.media_path = "clip.mp4"
+    processor.main_window = SimpleNamespace(
+        control={"LiveSoundVolumeDecimalSlider": 1.0}
+    )
+
+    args = processor._live_sound_args(0.0, 1.0)
+
+    assert "atrim" not in args[args.index("-af") + 1]
+
+
+def test_start_times_are_probed_once_per_file(tmp_path, monkeypatch):
+    calls = []
+
+    def run(args, **_):
+        calls.append(args)
+        return _RunResult(
+            stdout='{"streams":[{"start_time":"1.421333"}],'
+            '"format":{"start_time":"1.400000"}}'
+        )
+
+    monkeypatch.setattr("app.helpers.miscellaneous.subprocess.run", run)
+    clip = tmp_path / "clip.ts"
+    clip.write_bytes(b"x")
+
+    for _ in range(2):
+        assert misc_helpers.probe_video_start_times(str(clip)) == (1.421333, 1.4)
+    assert len(calls) == 1
+    assert misc_helpers.probe_video_start_times(str(tmp_path / "missing.ts")) is None
+
+
+def test_start_times_are_unknown_when_ffprobe_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "app.helpers.miscellaneous.subprocess.run",
+        lambda *_, **__: _RunResult(returncode=1),
+    )
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"x")
+
+    assert misc_helpers.probe_video_start_times(str(clip)) is None

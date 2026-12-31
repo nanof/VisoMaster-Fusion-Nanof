@@ -10894,6 +10894,41 @@ class VideoProcessor(QObject):
 
     # --- Audio Methods ---
 
+    def _live_sound_args(self, seek_time: float, tempo: float) -> list[str]:
+        """ffplay command whose first sound is the one of ``seek_time``.
+
+        ffplay's -ss goes to the video key frame before the requested time and plays
+        from there, up to several seconds early. "atrim" drops that part unheard.
+        """
+        filters = [
+            f"volume={self.main_window.control['LiveSoundVolumeDecimalSlider']}",
+            f"atempo={tempo}",
+        ]
+        start_times = misc_helpers.probe_video_start_times(str(self.media_path))
+        if start_times is not None:
+            # atrim counts with the timestamps of the file, -ss from its beginning.
+            video_start, file_start = start_times
+            sound_start = video_start + seek_time
+            seek_time = max(0.0, sound_start - file_start)
+            if sound_start > 0:
+                filters.insert(0, f"atrim=start={sound_start:.6f}")
+        return [
+            "ffplay",
+            "-vn",  # No video
+            "-nodisp",
+            "-stats",
+            "-loglevel",
+            "quiet",
+            "-sync",
+            "audio",
+            "-af",
+            ",".join(filters),
+            "-i",
+            str(self.media_path),
+            "-ss",
+            f"{seek_time:.6f}",
+        ]
+
     def start_live_sound(self):
         """Starts ffplay subprocess to play audio synced to the current frame."""
         # VP-13: Guard against a None media_capture (e.g. called after stop_processing).
@@ -10939,6 +10974,8 @@ class VideoProcessor(QObject):
         )
         if fps_file <= 0:
             fps_file = float(self.fps) if self.fps > 0 else 30.0
+        # Built before the clock starts: the first time it has to probe the file.
+        args = self._live_sound_args(seek_time, fpsdiv)
         self._audio_sync_wall_t0 = time.perf_counter()
         self._audio_sync_anchor_fn = anchor_processing_fn
         if self._preview_fps_cap_active:
@@ -10967,23 +11004,6 @@ class VideoProcessor(QObject):
         if _did_audio_realign:
             self._clear_sequential_detection_feed_state(reset_rr_assignments=False)
         self._audio_sync_last_seek_monotonic = 0.0
-
-        args = [
-            "ffplay",
-            "-vn",  # No video
-            "-nodisp",
-            "-stats",
-            "-loglevel",
-            "quiet",
-            "-sync",
-            "audio",
-            "-af",
-            f"volume={self.main_window.control['LiveSoundVolumeDecimalSlider']}, atempo={fpsdiv}",
-            "-i",  # Specify the input...
-            self.media_path,
-            "-ss",  # ... THEN specify the seek time for a precise seek
-            str(seek_time),
-        ]
 
         self.ffplay_sound_sp = subprocess.Popen(
             args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
