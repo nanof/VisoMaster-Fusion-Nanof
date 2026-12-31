@@ -5,8 +5,12 @@ No ML models loaded; tests cover pure tensor/numpy operations.
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 import torch
+
+from app.processors.face_masks import FaceMasks
 
 
 # ---------------------------------------------------------------------------
@@ -517,3 +521,94 @@ def test_seg_guard_settings_are_exposed_in_the_ui():
         "SegGuardMinYawSlider",
         "SegGuardMinFaceRatioSlider",
     } <= keys
+
+
+_FIT_MOUTH = {
+    "MouthOriginalCavityBlurSlider": 15,
+    "MouthOriginalCavityDarkenDecimalSlider": 1.5,
+    "MouthParserStretchDecimalSlider": 1.0,
+}
+
+
+def _mouth_with_teeth(teeth_top: int):
+    """An original mouth whose white teeth start at teeth_top, and its labels."""
+    labels = torch.zeros(128, 128, dtype=torch.long)
+    labels[40:50, 34:94] = 12
+    labels[50:70, 34:94] = 11
+    labels[70:80, 34:94] = 13
+    image = torch.full((3, 128, 128), 20.0)
+    image[:, teeth_top:70, 34:94] = 240.0
+    return image, labels
+
+
+def _fitted_teeth_rows(labels_orig, labels_swap, image):
+    masks = FaceMasks(MagicMock())
+    swap = torch.full((3, 128, 128), 90.0)
+    overlay, mask = masks._enhance_and_align_original_mouth(
+        image, swap, labels_orig, labels_swap, _FIT_MOUTH
+    )
+    shown = (swap * (1.0 - mask) + overlay * mask)[0, :, 64]
+    return torch.where(shown > 150.0)[0]
+
+
+def test_teeth_keep_their_distance_to_the_upper_lip_whatever_the_parser_calls_mouth():
+    image, labels = _mouth_with_teeth(60)
+    reference = _fitted_teeth_rows(labels, labels, image)
+    assert abs(int(reference.min()) - 60) <= 2
+
+    # The parser takes the dark gap above the teeth for skin in the original face.
+    seen_smaller = labels.clone()
+    seen_smaller[50:60, 34:94] = 1
+    rows = _fitted_teeth_rows(seen_smaller, labels, image)
+
+    assert abs(int(rows.min()) - 60) <= 2
+
+
+def test_teeth_follow_the_upper_lip_of_the_new_face():
+    image, labels = _mouth_with_teeth(56)
+    lower = torch.roll(labels, 8, dims=0)
+
+    rows = _fitted_teeth_rows(labels, lower, image)
+
+    assert abs(int(rows.min()) - 64) <= 2
+
+
+def test_teeth_are_placed_by_the_opening_when_one_face_shows_no_upper_lip():
+    image, labels = _mouth_with_teeth(56)
+    no_lip = labels.clone()
+    no_lip[labels == 12] = 1
+
+    for labels_orig, labels_swap in ((no_lip, labels), (labels, no_lip)):
+        rows = _fitted_teeth_rows(labels_orig, labels_swap, image)
+        assert abs(int(rows.min()) - 56) <= 2
+
+
+def test_a_stray_mouth_pixel_does_not_resize_the_teeth(monkeypatch):
+    from app.processors import face_masks as module
+
+    scales = []
+    affine = module.v2.functional.affine
+
+    def spy(*args, **kwargs):
+        scales.append(kwargs["scale"])
+        return affine(*args, **kwargs)
+
+    monkeypatch.setattr(module.v2.functional, "affine", spy)
+    image, labels = _mouth_with_teeth(56)
+    stray = labels.clone()
+    stray[60, 4] = 13
+
+    _fitted_teeth_rows(stray, labels, image)
+
+    assert scales and all(abs(scale - 1.0) < 0.02 for scale in scales)
+
+
+def test_a_mouth_one_pixel_wide_is_not_fitted():
+    image, labels = _mouth_with_teeth(56)
+    line = torch.zeros_like(labels)
+    line[50:70, 64] = 11
+    masks = FaceMasks(MagicMock())
+
+    assert masks._enhance_and_align_original_mouth(
+        image, image, line, labels, _FIT_MOUTH
+    ) == (None, None)

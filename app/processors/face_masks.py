@@ -902,6 +902,28 @@ class FaceMasks:
 
         return overlay, final_mask
 
+    @staticmethod
+    def _mouth_vertical_anchors(
+        labels_orig: torch.Tensor,
+        labels_swap: torch.Tensor,
+        inner_orig: torch.Tensor,
+        inner_swap: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Heights that must match in both faces: the lower edge of the upper lip, so the
+        teeth hang from it. The top of the opening depends on what the parser takes for
+        teeth, and is only used when one of the faces shows no upper lip.
+        """
+        uppers = (labels_orig == 12, labels_swap == 12)
+        if bool(uppers[0].any() & uppers[1].any()):
+            lips = [torch.where(upper)[0].float() for upper in uppers]
+            return tuple(y.mean() + 1.5 * y.std(correction=0) for y in lips)
+        tops = [torch.where(inner)[0].float() for inner in (inner_orig, inner_swap)]
+        return tuple(
+            torch.topk(y, k=max(1, int(y.shape[0] * 0.01)), largest=False).values.mean()
+            for y in tops
+        )
+
     def _enhance_and_align_original_mouth(
         self,
         img_orig: torch.Tensor,
@@ -958,42 +980,39 @@ class FaceMasks:
             )
             enhanced_img_orig[:, ymin:ymax, xmin:xmax] = sharpened_mouth
 
-        # --- Alignment Logic (Stable Center of Mass) ---
+        # --- Alignment Logic ---
         y_o_full, x_o_full = torch.where(mouth_orig)
         y_s_full, x_s_full = torch.where(mouth_swap)
 
-        w_o = (x_o_full.max() - x_o_full.min()).float()
         w_s = (x_s_full.max() - x_s_full.min()).float()
 
-        if w_o <= 0.0 or w_s <= 0.0:
+        # The spread of the whole mouth, not its two outermost pixels.
+        spread_o = x_o_full.float().std(correction=0)
+        spread_s = x_s_full.float().std(correction=0)
+        cy_o, cy_s = self._mouth_vertical_anchors(
+            labels_orig, labels_swap, inner_orig, inner_swap
+        )
+        sx_o, sx_s, cx_o, cx_s, cy_o, cy_s = torch.stack(
+            [
+                spread_o,
+                spread_s,
+                x_o_full.float().mean(),
+                x_s_full.float().mean(),
+                cy_o,
+                cy_s,
+            ]
+        ).tolist()
+
+        mouthzoom = float(parameters.get("MouthParserStretchDecimalSlider", 1.05))
+        if sx_o <= 0.0 or sx_s <= 0.0 or mouthzoom <= 0.0:
             return None, None
-
-        cx_o = x_o_full.float().mean()
-        cx_s = x_s_full.float().mean()
-
-        y_anchor_orig = torch.where(inner_orig)[0]
-        y_anchor_swap = torch.where(inner_swap)[0]
-
-        top_o_k = max(1, int(y_anchor_orig.shape[0] * 0.01))
-        top_s_k = max(1, int(y_anchor_swap.shape[0] * 0.01))
-        cy_o = torch.topk(y_anchor_orig.float(), k=top_o_k, largest=False).values.mean()
-        cy_s = torch.topk(y_anchor_swap.float(), k=top_s_k, largest=False).values.mean()
-
-        mouthzoom = parameters.get("MouthParserStretchDecimalSlider", 1.05)
-        scale_factor = (w_s / w_o) * mouthzoom
-
-        if scale_factor <= 0.0:
-            return None, None
-
-        translate_x = cx_s - cx_o
-        translate_y = cy_s - cy_o
 
         affine_kwargs = {
             "angle": 0.0,
-            "translate": [translate_x.item(), translate_y.item()],
-            "scale": scale_factor.item(),
+            "translate": [cx_s - cx_o, cy_s - cy_o],
+            "scale": min(4.0, max(0.25, sx_s / sx_o * mouthzoom)),
             "shear": [0.0, 0.0],
-            "center": [cx_o.item(), cy_o.item()],
+            "center": [cx_o, cy_o],
         }
 
         overlay = v2.functional.affine(
