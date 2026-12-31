@@ -6744,12 +6744,8 @@ class VideoProcessor(QObject):
             self.ffmpeg_input_prefetched_frame = None
             return
 
-        try:
-            if proc.stdout and not proc.stdout.closed:
-                proc.stdout.close()
-        except Exception:
-            pass
-
+        # Stop FFmpeg before closing its pipe: close() waits for a read() in progress
+        # in the feeder thread, which only returns when FFmpeg sends data or exits.
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -6760,6 +6756,12 @@ class VideoProcessor(QObject):
                 proc.wait(timeout=2.0)
             except Exception:
                 pass
+        except Exception:
+            pass
+
+        try:
+            if proc.poll() is not None and proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
         except Exception:
             pass
 

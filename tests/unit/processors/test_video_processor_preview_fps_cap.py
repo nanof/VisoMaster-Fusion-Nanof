@@ -1,3 +1,7 @@
+import subprocess
+import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -188,3 +192,45 @@ def test_ffmpeg_stream_reads_hd_videos_without_a_color_tag_as_bt709(
     args = popen.call_args.args[0]
     filters = args[args.index("-vf") + 1].split(",")
     assert (filters[0] == "setparams=colorspace=bt709") is corrected
+
+
+def test_stopping_the_ffmpeg_stream_frees_a_reader_that_waits_for_a_frame() -> None:
+    # Sends less than a frame and stalls, like FFmpeg on an unresponsive drive.
+    stalled = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; sys.stdout.buffer.write(b'x' * 10); "
+            "sys.stdout.flush(); time.sleep(60)",
+        ],
+        stdout=subprocess.PIPE,
+        bufsize=10**7,
+    )
+    processor = _capped_processor()
+    processor.ffmpeg_input_sp = stalled
+    processor.ffmpeg_input_width = 64
+    processor.ffmpeg_input_height = 64
+    processor.ffmpeg_input_prefetched_frame = None
+    results = []
+    reader = threading.Thread(
+        target=lambda: results.append(processor._read_frame_from_ffmpeg_input_stream()),
+        daemon=True,
+    )
+    stopper = threading.Thread(
+        target=processor._stop_recording_ffmpeg_input_stream, daemon=True
+    )
+    try:
+        reader.start()
+        time.sleep(0.5)
+        assert reader.is_alive()
+        stopper.start()
+        stopper.join(timeout=8.0)
+        assert not stopper.is_alive()
+        reader.join(timeout=2.0)
+        assert results == [(False, None)]
+        assert stalled.poll() is not None
+        assert stalled.stdout.closed
+        assert processor.ffmpeg_input_sp is None
+    finally:
+        stalled.kill()
+        stalled.wait(timeout=5.0)
