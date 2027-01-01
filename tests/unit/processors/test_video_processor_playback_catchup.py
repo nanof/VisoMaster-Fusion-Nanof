@@ -243,3 +243,85 @@ def test_an_unreadable_frame_after_a_jump_falls_back_to_the_ones_before() -> Non
 def test_recordings_do_not_step_back() -> None:
     vp, _ = _file_that_ends_early(current_frame_number=100, recording=True)
     assert not vp._step_back_from_unreadable_frame()
+
+
+def _segment_jump(monkeypatch, *, audio_master: bool = False):
+    """A preview whose reader has just jumped to the segment that starts at 300."""
+    vp = _processor(sound=True)
+    vp.main_window.control["LiveSoundDelayDecimalSlider"] = 0.3
+    vp._segment_sound_frame = 300
+    vp._segment_sound_show_at = 0.0
+    vp._wall_clock_use_audio_file_rate = audio_master
+    vp._audio_sync_wall_t0 = 0.0
+    vp.frames_to_display = {}
+    vp.ffplay_sound_sp = object()
+    now = [1000.0]
+    calls = []
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+    vp._preview_neural_decouple_display_active = lambda: False
+
+    def stop():
+        calls.append("stop")
+        vp.ffplay_sound_sp = None
+
+    def start(at_frame=None):
+        calls.append(at_frame)
+        vp.ffplay_sound_sp = object()
+        vp._audio_sync_wall_t0 = now[0]
+
+    vp.stop_live_sound = stop
+    vp.start_live_sound = start
+    return vp, now, calls
+
+
+@pytest.mark.parametrize("audio_master", [False, True])
+def test_the_sound_restarts_with_each_segment(monkeypatch, audio_master) -> None:
+    vp, now, calls = _segment_jump(monkeypatch, audio_master=audio_master)
+
+    assert vp._hold_picture_for_segment_sound()
+    assert vp._hold_picture_for_segment_sound()
+    assert calls == ["stop"]  # Silent until the first frame is ready.
+
+    vp.frames_to_display[300] = object()
+    assert vp._hold_picture_for_segment_sound()
+    now[0] += 0.29
+    assert vp._hold_picture_for_segment_sound()
+    now[0] += 0.02
+    assert not vp._hold_picture_for_segment_sound()
+    assert not vp._hold_picture_for_segment_sound()
+    assert calls == ["stop", 300]
+    if audio_master:
+        assert vp._playback_clock_anchor_frame == 300
+        assert vp._playback_clock_t0 == 1000.0
+
+
+def test_the_picture_does_not_wait_without_a_segment_jump(monkeypatch) -> None:
+    vp, _, calls = _segment_jump(monkeypatch)
+    vp._segment_sound_frame = None
+    assert not vp._hold_picture_for_segment_sound()
+    assert calls == []
+
+
+def test_a_segment_ends_when_its_last_frame_was_displayed(monkeypatch) -> None:
+    vp = _processor()
+    now = [1000.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+    vp._playback_segment_idle_since = 0.0
+    vp._raw_frame_queue = None
+    vp.frame_queue = SimpleNamespace(unfinished_tasks=1)
+    vp.frames_to_display = {144: object()}
+    vp._playback_last_fed = 144
+    vp.next_frame_to_display = 140
+    assert not vp._playback_segment_shown()
+    vp.next_frame_to_display = 145
+    assert vp._playback_segment_shown()
+
+    # The last frame was lost: nothing is on its way any more.
+    vp.next_frame_to_display = 144
+    vp.frames_to_display = {}
+    now[0] += 10
+    assert not vp._playback_segment_shown()
+    vp.frame_queue.unfinished_tasks = 0
+    assert not vp._playback_segment_shown()
+    now[0] += 0.6
+    assert vp._playback_segment_shown()

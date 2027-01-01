@@ -883,3 +883,38 @@ def test_start_times_are_unknown_when_ffprobe_fails(tmp_path, monkeypatch):
     clip.write_bytes(b"x")
 
     assert misc_helpers.probe_video_start_times(str(clip)) is None
+
+
+def test_live_sound_at_a_segment_does_not_move_the_preview(monkeypatch):
+    monkeypatch.setattr(misc_helpers, "capture_get_prop", lambda *_a: 24.0)
+    monkeypatch.setattr(misc_helpers, "probe_video_start_times", lambda _p: (0.0, 0.0))
+    commands = []
+    monkeypatch.setattr(
+        "app.processors.video_processor.subprocess.Popen",
+        lambda args, **_kw: commands.append(args) or object(),
+    )
+    processor = VideoProcessor.__new__(VideoProcessor)
+    processor.main_window = SimpleNamespace(
+        control={
+            "LiveSoundVolumeDecimalSlider": 1.0,
+            "VideoPlaybackCustomFpsToggle": False,
+        }
+    )
+    processor.media_capture = object()
+    processor.media_path = "clip.mp4"
+    processor.ffplay_sound_sp = None
+    processor.recording = False
+    processor.fps = 24.0
+    processor._used_ffmpeg_cap = False
+    processor._preview_fps_cap_active = False
+    # Where playback started; it must not be used for the next segments.
+    processor.live_sound_seek_time = 2.0
+    processor.current_frame_number = 312
+    processor.next_frame_to_display = 300
+
+    processor.start_live_sound(at_frame=300)
+
+    assert commands[0][commands[0].index("-ss") + 1] == "12.500000"
+    assert processor._audio_sync_anchor_fn == 300
+    assert processor.current_frame_number == 312
+    assert processor.next_frame_to_display == 300

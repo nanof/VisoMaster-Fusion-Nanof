@@ -616,6 +616,11 @@ class VideoProcessor(QObject):
         self._playback_segments: list[tuple[int, int]] = []
         self._playback_segment_index: int = 0
         self._playback_segment_end: int | None = None
+        # First frame of the segment that the live sound has to start from, and when
+        # that frame may be shown (0.0: the sound has not been started yet).
+        self._segment_sound_frame: int | None = None
+        self._segment_sound_show_at: float = 0.0
+        self._playback_segment_idle_since: float = 0.0
 
         # Playback benchmark: one decoded frame, pipeline repeated (preview only; no recording).
         self._playback_benchmark_same_frame_active: bool = False
@@ -3437,9 +3442,15 @@ class VideoProcessor(QObject):
                         and self._playback_segment_end is not None
                         and self.current_frame_number > self._playback_segment_end
                     ):
+                        if not self._playback_segment_shown():
+                            time.sleep(0.002)
+                            continue
                         next_start = self._advance_playback_segment()
                         if next_start is None:
                             break
+                        if self.main_window.liveSoundButton.isChecked():
+                            self._segment_sound_show_at = 0.0
+                            self._segment_sound_frame = int(next_start)
                         print(
                             f"[INFO] Feeder: playback segment "
                             f"{self._playback_segment_index + 1}/"
@@ -3502,6 +3513,7 @@ class VideoProcessor(QObject):
                     and not is_segment_mode
                     and not self.recording
                     and self._wall_clock_use_audio_file_rate
+                    and self._segment_sound_frame is None
                     and self._playback_use_wall_clock
                     and not self.is_av1_codec
                     and not self._playback_benchmark_same_frame_active
@@ -4154,6 +4166,57 @@ class VideoProcessor(QObject):
         self._playback_segment_end = end_f
         return start_f
 
+    def _playback_segment_shown(self) -> bool:
+        """True once every frame read from the current segment has been displayed.
+
+        The jump to the next segment empties the buffers, so going earlier would cut
+        the end of this one.
+        """
+        last_fed = self._playback_last_fed
+        if last_fed is None or self.next_frame_to_display > last_fed:
+            self._playback_segment_idle_since = 0.0
+            return True
+        raw_queue = self._raw_frame_queue
+        if (
+            self.frames_to_display
+            or self._safe_unfinished_tasks() > 0
+            or (raw_queue is not None and raw_queue.qsize() > 0)
+        ):
+            self._playback_segment_idle_since = 0.0
+            return False
+        # Nothing left on its way: the last frame was lost, do not wait forever.
+        now = time.perf_counter()
+        if self._playback_segment_idle_since <= 0.0:
+            self._playback_segment_idle_since = now
+        return now - self._playback_segment_idle_since > 0.5
+
+    def _hold_picture_for_segment_sound(self) -> bool:
+        """Restart the live sound at a new segment. True while the picture must wait.
+
+        ffplay needs a moment to be heard, so it starts when the first frame is ready
+        and the frame is shown after the same delay as when playback starts.
+        """
+        start_frame = self._segment_sound_frame
+        if start_frame is None:
+            return False
+        if self._segment_sound_show_at <= 0.0:
+            if self.ffplay_sound_sp:
+                self.stop_live_sound()  # Still playing what follows the last segment.
+            if not self.frames_to_display:
+                return True
+            self.start_live_sound(at_frame=start_frame)
+            self._segment_sound_show_at = (
+                time.perf_counter() + self._audio_start_delay_ms() / 1000.0
+            )
+            return True
+        if time.perf_counter() < self._segment_sound_show_at:
+            return True
+        if self._wall_clock_use_audio_file_rate:
+            self._playback_clock_t0 = self._audio_sync_wall_t0
+            self._playback_clock_anchor_frame = start_frame
+        self._segment_sound_frame = None
+        return False
+
     def _seek_feeder_read_to(
         self, processing_frame: int, target_height: int
     ) -> int | None | str:
@@ -4661,6 +4724,10 @@ class VideoProcessor(QObject):
                 self.playback_frames_displayed += 1
                 self._arm_display_metronome_after_frame_shown()
                 return
+
+        if self._hold_picture_for_segment_sound():
+            self._arm_display_metronome_retry_ms(_retry_ms)
+            return
 
         # --- 6. Get the frame to display (if ready) ---
         frame = None
@@ -5372,6 +5439,7 @@ class VideoProcessor(QObject):
         self.is_playing_segments = False
         self._playback_segments = []
         self._playback_segment_end = None
+        self._segment_sound_frame = None
         if not self.recording and self.main_window.control.get(
             "VideoPlaybackSegmentsToggle", False
         ):
@@ -6333,6 +6401,7 @@ class VideoProcessor(QObject):
         self.processing = False
         self.is_processing_segments = False
         self.is_playing_segments = False
+        self._segment_sound_frame = None
         self.live_sound_seek_time = None
         self.recording = False
         self.tail_pending_stall_start_sec = 0.0
@@ -10929,8 +10998,12 @@ class VideoProcessor(QObject):
             f"{seek_time:.6f}",
         ]
 
-    def start_live_sound(self):
-        """Starts ffplay subprocess to play audio synced to the current frame."""
+    def start_live_sound(self, at_frame: int | None = None):
+        """Starts ffplay subprocess to play audio synced to the current frame.
+
+        ``at_frame`` starts it at another frame of the pipeline while the preview keeps
+        running, without moving the reader or the display.
+        """
         # VP-13: Guard against a None media_capture (e.g. called after stop_processing).
         if not self.media_capture:
             print("[WARN] start_live_sound: media_capture is None, cannot start audio.")
@@ -10939,8 +11012,12 @@ class VideoProcessor(QObject):
         if self.ffplay_sound_sp:
             self.stop_live_sound()
 
-        anchor_fn = self._timeline_frame_from_ui()
-        anchor_processing_fn = self._timeline_to_processing_frame(anchor_fn)
+        if at_frame is None:
+            anchor_fn = self._timeline_frame_from_ui()
+            anchor_processing_fn = self._timeline_to_processing_frame(anchor_fn)
+        else:
+            anchor_processing_fn = int(at_frame)
+            anchor_fn = self._processing_to_timeline_frame(anchor_processing_fn)
         cap_fps = misc_helpers.capture_get_prop(self.media_capture, cv2.CAP_PROP_FPS)
         try:
             cap_fps_f = float(cap_fps)
@@ -10948,7 +11025,11 @@ class VideoProcessor(QObject):
             cap_fps_f = 0.0
         if cap_fps_f <= 0:
             cap_fps_f = float(self.fps) if self.fps > 0 else 30.0
-        if self.live_sound_seek_time is not None and not self.recording:
+        if (
+            at_frame is None
+            and self.live_sound_seek_time is not None
+            and not self.recording
+        ):
             seek_time = float(self.live_sound_seek_time)
         else:
             seek_time = anchor_fn / cap_fps_f
@@ -10987,6 +11068,17 @@ class VideoProcessor(QObject):
             self._audio_sync_fps_file = fps_file
             self._audio_sync_rate = float(fpsdiv)
 
+        if at_frame is None:
+            self._move_playback_to_sound(anchor_fn, anchor_processing_fn)
+
+        self.ffplay_sound_sp = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+
+    def _move_playback_to_sound(
+        self, anchor_fn: int, anchor_processing_fn: int
+    ) -> None:
+        """Put the reader and the display on the frame the live sound starts from."""
         _did_audio_realign = False
         with self.state_lock:
             self.next_frame_to_display = anchor_processing_fn
@@ -11004,10 +11096,6 @@ class VideoProcessor(QObject):
         if _did_audio_realign:
             self._clear_sequential_detection_feed_state(reset_rr_assignments=False)
         self._audio_sync_last_seek_monotonic = 0.0
-
-        self.ffplay_sound_sp = subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        )
 
     def _start_synchronized_playback(self):
         """
