@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -256,6 +257,12 @@ def test_ui_disable_of_pipeline_slot_preserves_detailer_model():
     control_actions.handle_restorer_state_change(
         window, False, "FaceRestorerEnableToggle"
     )
+    # Another thread releases the replaced model; it must have looked at the slots
+    # before the detailer leaves its own.
+    deadline = time.monotonic() + 10
+    while window._restorer_loader.busy:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
     processor.unload_model.assert_not_called()
     assert restorers.active_model_slot1 is None
     restorers.release_extra_slot(3)
@@ -359,4 +366,3 @@ def test_reference_restoration_returns_magnified_canvas_coordinates():
     torch.testing.assert_close(
         out[:, 384:640, 384:640], frame[:, 384:640, 384:640], atol=0.01, rtol=0
     )
-
